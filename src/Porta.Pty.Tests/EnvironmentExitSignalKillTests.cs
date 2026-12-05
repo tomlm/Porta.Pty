@@ -119,6 +119,23 @@ namespace Porta.Pty.Tests
         }
 
         [TestMethod]
+        public async Task InheritEnvironmentDefault_EmptyValueRemovesAnInheritedVariable()
+        {
+            RequireInheritedVariable();
+
+            // README: "empty value removes the variable". The merge removed it, but on Unix the shim used to start
+            // again from the native environ, so the inherited value came back.
+            var names = (await RunEnvAsync(new Dictionary<string, string> { [InheritedVariable] = string.Empty }, inherit: null)).Keys.ToList();
+
+            names.Should().NotContain(InheritedVariable, "an empty value must remove an inherited variable; the child saw [{0}]", string.Join(", ", names));
+            names.Should().Contain(ManagedOnlyVariable, "the rest of the parent's environment is still inherited");
+            if (!IsWindows)
+            {
+                names.Should().Contain("TERM", "the library still defaults TERM when inheriting");
+            }
+        }
+
+        [TestMethod]
         [DataRow(SIGKILL, DisplayName = "SIGKILL")]
         [DataRow(SIGSEGV, DisplayName = "SIGSEGV")]
         public async Task Unix_ChildKilledByASignal_ReportsExitSignal(int signal)
