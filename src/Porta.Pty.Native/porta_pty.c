@@ -246,9 +246,9 @@ extern char** environ;
  * versions called getenv/setenv/unsetenv in the child (and execvp, whose PATH search allocates): setenv takes
  * libc's environment lock and may malloc, so if another thread of the host held either at the moment
  * of fork, the child waits for ever on a lock no thread in it will release, and the spawn hangs before
- * the program starts. Now the parent builds the child's environment array and resolves the program's
- * path, with the same results as before, and the child only resets signals, closes descriptors,
- * chdir()s and execve()s.
+ * the program starts. Now the parent builds the child's environment array and the list of paths
+ * execvp would try, and the child only resets signals, closes descriptors, chdir()s and tries each
+ * path with execve as execvp would.
  */
 static const char pty_default_term[] = "TERM=xterm-256color";
 
@@ -273,6 +273,12 @@ static int pty_env_key_is(const char* entry, const char* name, size_t key_len)
  * envp with no '=' are ignored, as before. The strings themselves are the parent's and envp's (the
  * child has a copy of both); only the array is allocated, and the caller frees it after fork.
  * Returns NULL only when the array can't be allocated.
+ *
+ * This reads the live environ, so it must not race a native setenv/unsetenv/putenv on another thread:
+ * libc offers no lock a caller can share, and a concurrent change can shorten or free the array being
+ * read. A host that changes its native environment from other threads should pass the complete
+ * environment with PTY_SPAWN_CLEAR_ENV instead, which never reads environ. (.NET's
+ * Environment.SetEnvironmentVariable changes only .NET's own copy on Unix, never environ.)
  */
 static char** pty_build_env(char* const envp[])
 {
@@ -321,83 +327,133 @@ static char** pty_build_env(char* const envp[])
     return env;
 }
 
-/* 0 when path (relative ones from working_dir, where the child will be) is a regular file we may
- * execute, EACCES when it exists but may not be executed, ENOENT otherwise. */
-static int pty_check_exec(const char* path, const char* working_dir)
-{
-    char joined[4096];
-    const char* check = path;
-    if (path[0] != '/' && working_dir != NULL && working_dir[0] != '\0') {
-        int len = snprintf(joined, sizeof(joined), "%s/%s", working_dir, path);
-        if (len < 0 || (size_t)len >= sizeof(joined)) return ENAMETOOLONG;
-        check = joined;
-    }
-    struct stat st;
-    if (stat(check, &st) != 0 || S_ISDIR(st.st_mode)) return ENOENT;
-    return access(check, X_OK) == 0 ? 0 : EACCES;
-}
-
 /*
- * The path execvp would have run, searched in the child's environment's PATH (the default path when
- * it has none; an empty element is the working directory). A file naming a '/' is used as given.
- * Returns a malloc'd path, or NULL with *error set to what execvp would have failed with.
+ * The paths execvp would try, in order, as one NULL-terminated array (a single allocation, freed by the
+ * caller after fork): file itself when it names a '/'; otherwise file in each element of the child's
+ * environment's PATH (the default path when it has none), an empty element meaning the current
+ * directory, which in the child is already working_dir. Nothing is checked here: the child tries each
+ * with execve and follows execvp's rules (see pty_exec_candidates), so a script whose interpreter is
+ * missing, a directory or a permission problem behave exactly as with execvp. NULL with *error set
+ * when there is nothing to try (ENOENT for an empty file) or no memory (ENOMEM).
  */
-static char* pty_resolve_program(const char* file, char* const env[], const char* working_dir, int* error)
+static char** pty_build_candidates(const char* file, char* const env[], int* error)
 {
     if (file == NULL || file[0] == '\0') {
         *error = ENOENT;
         return NULL;
     }
-    if (strchr(file, '/') != NULL) {
-        char* copy = strdup(file);
-        if (copy == NULL) *error = ENOMEM;
-        return copy;
-    }
 
-    const char* search = _PATH_DEFPATH;
-    for (size_t i = 0; env[i] != NULL; i++) {
-        if (pty_env_key_is(env[i], "PATH", 4)) { search = env[i] + 5; break; }
+    const char* search = NULL;
+    if (strchr(file, '/') == NULL) {
+        search = _PATH_DEFPATH;
+        for (size_t i = 0; env[i] != NULL; i++) {
+            if (pty_env_key_is(env[i], "PATH", 4)) { search = env[i] + 5; break; }
+        }
     }
 
     size_t file_len = strlen(file);
-    int denied = 0;
+    size_t count = 1;
+    size_t bytes = file_len + 1;
+    if (search != NULL) {
+        for (const char* c = search; *c != '\0'; c++) {
+            if (*c == ':') count++;
+        }
+        /* Every element contributes "dir/" + file + NUL; an empty one becomes "./" + file + NUL. */
+        bytes = strlen(search) + count * (file_len + 3);
+    }
+
+    char** list = (char**)malloc((count + 1) * sizeof(char*) + bytes);
+    if (list == NULL) {
+        *error = ENOMEM;
+        return NULL;
+    }
+    char* out = (char*)(list + count + 1);
+
+    if (search == NULL) {
+        memcpy(out, file, file_len + 1);
+        list[0] = out;
+        list[1] = NULL;
+        return list;
+    }
+
+    size_t n = 0;
     for (const char* dir = search;;) {
         const char* end = strchr(dir, ':');
         size_t dir_len = end != NULL ? (size_t)(end - dir) : strlen(dir);
-        char* candidate = (char*)malloc(dir_len + file_len + 3);
-        if (candidate == NULL) {
-            *error = ENOMEM;
-            return NULL;
-        }
+        list[n++] = out;
         if (dir_len == 0) {
-            memcpy(candidate, "./", 2);
-            memcpy(candidate + 2, file, file_len + 1);
+            memcpy(out, "./", 2);
+            out += 2;
         } else {
-            memcpy(candidate, dir, dir_len);
-            candidate[dir_len] = '/';
-            memcpy(candidate + dir_len + 1, file, file_len + 1);
+            memcpy(out, dir, dir_len);
+            out += dir_len;
+            *out++ = '/';
         }
-        int check = pty_check_exec(candidate, working_dir);
-        if (check == 0) return candidate;
-        if (check == EACCES) denied = 1;
-        free(candidate);
+        memcpy(out, file, file_len + 1);
+        out += file_len + 1;
         if (end == NULL) break;
         dir = end + 1;
     }
-    *error = denied ? EACCES : ENOENT;
-    return NULL;
+    list[n] = NULL;
+    return list;
 }
 
-/* argv for running path with /bin/sh, execvp's fallback for a file the kernel won't execute (ENOEXEC):
- * { "sh", path, argv[1], ... }. NULL when it can't be allocated; the fallback is then skipped. */
-static char** pty_build_sh_argv(const char* path, char* const argv[])
+/*
+ * In the child only: try each candidate with execve as execvp does, and _exit with the errno execvp
+ * would have failed with. Allocation-free and async-signal-safe: sh_argv (from pty_build_sh_argv) is
+ * the child's own copy, so writing its path slot needs no allocation.
+ *  - ENOEXEC: hand the file to /bin/sh, as execvp does; that attempt's errno is then the candidate's.
+ *  - EACCES: remember it and keep searching; if nothing runs, fail with EACCES rather than ENOENT.
+ *  - ENOENT, ENOTDIR, ESTALE, ENODEV, ETIMEDOUT: not this one; keep searching.
+ *  - Anything else (ELOOP, E2BIG, ENOMEM, ...): stop and fail with it.
+ */
+static void pty_exec_candidates(char* const candidates[], char* const argv[], char* const env[], char** sh_argv)
+{
+    int denied = 0;
+    int last = ENOENT;
+    for (size_t i = 0; candidates[i] != NULL; i++) {
+        execve(candidates[i], argv, env);
+        int e = errno;
+        if (e == ENOEXEC && sh_argv != NULL) {
+            sh_argv[1] = candidates[i];
+            execve(_PATH_BSHELL, sh_argv, env);
+            e = errno;
+        }
+        switch (e) {
+            case EACCES:
+                denied = 1;
+                break;
+            case ENOENT:
+            case ENOTDIR:
+#ifdef ESTALE
+            case ESTALE:
+#endif
+#ifdef ENODEV
+            case ENODEV:
+#endif
+#ifdef ETIMEDOUT
+            case ETIMEDOUT:
+#endif
+                break;
+            default:
+                _exit(e);
+        }
+        last = e;
+    }
+    _exit(denied ? EACCES : last);
+}
+
+/* argv for running a file with /bin/sh, execvp's fallback for a file the kernel won't execute (ENOEXEC):
+ * { "sh", <the file, filled in by the child>, argv[1], ... }. NULL when it can't be allocated; the
+ * fallback is then skipped. */
+static char** pty_build_sh_argv(char* const argv[])
 {
     size_t argc = 0;
     while (argv != NULL && argv[argc] != NULL) argc++;
     char** sh_argv = (char**)calloc(argc + 3, sizeof(char*));
     if (sh_argv == NULL) return NULL;
     sh_argv[0] = (char*)"sh";
-    sh_argv[1] = (char*)path;
+    sh_argv[1] = NULL;
     for (size_t i = 1; i < argc; i++) sh_argv[i + 1] = argv[i];
     return sh_argv;
 }
@@ -484,9 +540,9 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
      * at which point it takes its default action on the child — which is what the sender meant.
      * This is what .NET's own ForkAndExecProcess does before exec, for the same reason.
      */
-    /* The child's environment, program path and sh fallback, made before fork (see
-     * pty_build_env). A program that can't be found still forks, and the child exits with the errno
-     * execvp would have, as before. */
+    /* The child's environment, the paths execvp would try and the sh fallback, made before fork
+     * (see pty_build_env and pty_build_candidates). A program that can't be found still forks, and
+     * the child exits with the errno execvp would have, as before. */
     static char* const empty_env[] = { NULL };
     char** built_env = NULL;
     char* const* child_env;
@@ -501,13 +557,13 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
         child_env = built_env;
     }
     int resolve_error = 0;
-    char* program = pty_resolve_program(file, child_env, working_dir, &resolve_error);
-    if (program == NULL && resolve_error == ENOMEM) {
+    char** candidates = pty_build_candidates(file, child_env, &resolve_error);
+    if (candidates == NULL && resolve_error == ENOMEM) {
         free(built_env);
         result.error = ENOMEM;
         return result;
     }
-    char** sh_argv = program != NULL ? pty_build_sh_argv(program, argv) : NULL;
+    char** sh_argv = candidates != NULL ? pty_build_sh_argv(argv) : NULL;
 
     int master_fd = -1;
     sigset_t all_signals, saved_mask;
@@ -516,7 +572,7 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
     if (mask_err != 0) {
         /* saved_mask is unspecified on failure; spawning with an unknown mask is worse than not spawning. */
         free(sh_argv);
-        free(program);
+        free(candidates);
         free(built_env);
         result.error = mask_err;
         return result;
@@ -537,7 +593,7 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
     if (pid != 0) {
         /* Parent: the child has its own copies now. */
         free(sh_argv);
-        free(program);
+        free(candidates);
         free(built_env);
     }
 
@@ -574,20 +630,13 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
         }
         
         /* Only execve from here, with what the parent prepared; no getenv, setenv,
-         * malloc or PATH search after fork (see pty_build_env). */
-        if (program == NULL) {
+         * malloc or PATH search after fork (see pty_build_env and pty_build_candidates). */
+        if (candidates == NULL) {
             _exit(resolve_error);
         }
-        execve(program, argv, child_env);
-        if (errno == ENOEXEC && sh_argv != NULL) {
-            /* What execvp does for a file the kernel won't run: hand it to the shell. */
-            execve(_PATH_BSHELL, sh_argv, child_env);
-        }
-
-        /* If we get here, execve failed */
-        _exit(errno);
+        pty_exec_candidates(candidates, argv, child_env, sh_argv);
     }
-    
+
     /* Parent process */
     result.master_fd = master_fd;
     result.pid = pid;
