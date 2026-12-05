@@ -55,6 +55,10 @@
 #include <termios.h>
 #include <sys/wait.h>
 #include <signal.h>
+/* For the spawn preparation done before fork (_PATH_DEFPATH, _PATH_BSHELL, stat, snprintf). */
+#include <paths.h>
+#include <stdio.h>
+#include <sys/stat.h>
 
 /* Export macro for shared library symbols */
 #if defined(_WIN32)
@@ -235,6 +239,225 @@ static void pty_close_inherited_fds(void)
 extern char** environ;
 #endif
 
+/*
+ * Everything the child needs is prepared HERE, in the parent, before fork.
+ *
+ * The child of a multithreaded process may call only async-signal-safe functions until it execs. Earlier
+ * versions called getenv/setenv/unsetenv in the child (and execvp, whose PATH search allocates): setenv takes
+ * libc's environment lock and may malloc, so if another thread of the host held either at the moment
+ * of fork, the child waits for ever on a lock no thread in it will release, and the spawn hangs before
+ * the program starts. Now the parent builds the child's environment array and the list of paths
+ * execvp would try, and the child only resets signals, closes descriptors, chdir()s and tries each
+ * path with execve as execvp would.
+ */
+static const char pty_default_term[] = "TERM=xterm-256color";
+
+static char** pty_parent_environ(void)
+{
+#if defined(__APPLE__)
+    return *_NSGetEnviron();
+#else
+    return environ;
+#endif
+}
+
+/* Whether "KEY=..." entry has the key of the first key_len bytes of name. */
+static int pty_env_key_is(const char* entry, const char* name, size_t key_len)
+{
+    return strncmp(entry, name, key_len) == 0 && entry[key_len] == '=';
+}
+
+/*
+ * The child's environment, as 2.2.4's child made it with setenv: the parent's environ, then TERM if
+ * the parent has none, then each "KEY=VALUE" of envp in order, an empty VALUE removing KEY. Entries of
+ * envp with no '=' are ignored, as before. The strings themselves are the parent's and envp's (the
+ * child has a copy of both); only the array is allocated, and the caller frees it after fork.
+ * Returns NULL only when the array can't be allocated.
+ *
+ * This reads the live environ, so it must not race a native setenv/unsetenv/putenv on another thread:
+ * libc offers no lock a caller can share, and a concurrent change can shorten or free the array being
+ * read. A host that changes its native environment from other threads should pass the complete
+ * environment with PTY_SPAWN_CLEAR_ENV instead, which never reads environ. (.NET's
+ * Environment.SetEnvironmentVariable changes only .NET's own copy on Unix, never environ.)
+ */
+static char** pty_build_env(char* const envp[])
+{
+    char** parent = pty_parent_environ();
+    size_t np = 0, ne = 0;
+    while (parent != NULL && parent[np] != NULL) np++;
+    while (envp != NULL && envp[ne] != NULL) ne++;
+
+    char** env = (char**)calloc(np + ne + 2, sizeof(char*));
+    if (env == NULL) {
+        return NULL;
+    }
+
+    size_t n = 0;
+    int has_term = 0;
+    for (size_t i = 0; i < np; i++) {
+        env[n++] = parent[i];
+        if (pty_env_key_is(parent[i], "TERM", 4)) has_term = 1;
+    }
+    if (!has_term) {
+        env[n++] = (char*)pty_default_term;
+    }
+
+    for (size_t i = 0; i < ne; i++) {
+        const char* eq = strchr(envp[i], '=');
+        if (eq == NULL) continue;
+        size_t key_len = (size_t)(eq - envp[i]);
+        size_t found = n;
+        for (size_t j = 0; j < n; j++) {
+            if (pty_env_key_is(env[j], envp[i], key_len)) { found = j; break; }
+        }
+        if (eq[1] == '\0') {
+            /* Empty value means unset: remove every entry with this key, keeping the order. */
+            size_t kept = 0;
+            for (size_t j = 0; j < n; j++) {
+                if (!pty_env_key_is(env[j], envp[i], key_len)) env[kept++] = env[j];
+            }
+            n = kept;
+        } else if (found < n) {
+            env[found] = envp[i];
+        } else {
+            env[n++] = envp[i];
+        }
+    }
+    env[n] = NULL;
+    return env;
+}
+
+/*
+ * The paths execvp would try, in order, as one NULL-terminated array (a single allocation, freed by the
+ * caller after fork): file itself when it names a '/'; otherwise file in each element of the child's
+ * environment's PATH (the default path when it has none), an empty element meaning the current
+ * directory, which in the child is already working_dir. Nothing is checked here: the child tries each
+ * with execve and follows execvp's rules (see pty_exec_candidates), so a script whose interpreter is
+ * missing, a directory or a permission problem behave exactly as with execvp. NULL with *error set
+ * when there is nothing to try (ENOENT for an empty file) or no memory (ENOMEM).
+ */
+static char** pty_build_candidates(const char* file, char* const env[], int* error)
+{
+    if (file == NULL || file[0] == '\0') {
+        *error = ENOENT;
+        return NULL;
+    }
+
+    const char* search = NULL;
+    if (strchr(file, '/') == NULL) {
+        search = _PATH_DEFPATH;
+        for (size_t i = 0; env[i] != NULL; i++) {
+            if (pty_env_key_is(env[i], "PATH", 4)) { search = env[i] + 5; break; }
+        }
+    }
+
+    size_t file_len = strlen(file);
+    size_t count = 1;
+    size_t bytes = file_len + 1;
+    if (search != NULL) {
+        for (const char* c = search; *c != '\0'; c++) {
+            if (*c == ':') count++;
+        }
+        /* Every element contributes "dir/" + file + NUL; an empty one becomes "./" + file + NUL. */
+        bytes = strlen(search) + count * (file_len + 3);
+    }
+
+    char** list = (char**)malloc((count + 1) * sizeof(char*) + bytes);
+    if (list == NULL) {
+        *error = ENOMEM;
+        return NULL;
+    }
+    char* out = (char*)(list + count + 1);
+
+    if (search == NULL) {
+        memcpy(out, file, file_len + 1);
+        list[0] = out;
+        list[1] = NULL;
+        return list;
+    }
+
+    size_t n = 0;
+    for (const char* dir = search;;) {
+        const char* end = strchr(dir, ':');
+        size_t dir_len = end != NULL ? (size_t)(end - dir) : strlen(dir);
+        list[n++] = out;
+        if (dir_len == 0) {
+            memcpy(out, "./", 2);
+            out += 2;
+        } else {
+            memcpy(out, dir, dir_len);
+            out += dir_len;
+            *out++ = '/';
+        }
+        memcpy(out, file, file_len + 1);
+        out += file_len + 1;
+        if (end == NULL) break;
+        dir = end + 1;
+    }
+    list[n] = NULL;
+    return list;
+}
+
+/*
+ * In the child only: try each candidate with execve as execvp does, and _exit with the errno execvp
+ * would have failed with. Allocation-free and async-signal-safe: sh_argv (from pty_build_sh_argv) is
+ * the child's own copy, so writing its path slot needs no allocation.
+ *  - ENOEXEC: hand the file to /bin/sh, as execvp does; that attempt's errno is then the candidate's.
+ *  - EACCES: remember it and keep searching; if nothing runs, fail with EACCES rather than ENOENT.
+ *  - ENOENT, ENOTDIR, ESTALE, ENODEV, ETIMEDOUT: not this one; keep searching.
+ *  - Anything else (ELOOP, E2BIG, ENOMEM, ...): stop and fail with it.
+ */
+static void pty_exec_candidates(char* const candidates[], char* const argv[], char* const env[], char** sh_argv)
+{
+    int denied = 0;
+    int last = ENOENT;
+    for (size_t i = 0; candidates[i] != NULL; i++) {
+        execve(candidates[i], argv, env);
+        int e = errno;
+        if (e == ENOEXEC && sh_argv != NULL) {
+            sh_argv[1] = candidates[i];
+            execve(_PATH_BSHELL, sh_argv, env);
+            e = errno;
+        }
+        switch (e) {
+            case EACCES:
+                denied = 1;
+                break;
+            case ENOENT:
+            case ENOTDIR:
+#ifdef ESTALE
+            case ESTALE:
+#endif
+#ifdef ENODEV
+            case ENODEV:
+#endif
+#ifdef ETIMEDOUT
+            case ETIMEDOUT:
+#endif
+                break;
+            default:
+                _exit(e);
+        }
+        last = e;
+    }
+    _exit(denied ? EACCES : last);
+}
+
+/* argv for running a file with /bin/sh, execvp's fallback for a file the kernel won't execute (ENOEXEC):
+ * { "sh", <the file, filled in by the child>, argv[1], ... }. NULL when it can't be allocated; the
+ * fallback is then skipped. */
+static char** pty_build_sh_argv(char* const argv[])
+{
+    size_t argc = 0;
+    while (argv != NULL && argv[argc] != NULL) argc++;
+    char** sh_argv = (char**)calloc(argc + 3, sizeof(char*));
+    if (sh_argv == NULL) return NULL;
+    sh_argv[0] = (char*)"sh";
+    sh_argv[1] = NULL;
+    for (size_t i = 1; i < argc; i++) sh_argv[i + 1] = argv[i];
+    return sh_argv;
+}
+
 PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
     const char* file,
     char* const argv[],
@@ -317,12 +540,40 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
      * at which point it takes its default action on the child — which is what the sender meant.
      * This is what .NET's own ForkAndExecProcess does before exec, for the same reason.
      */
+    /* The child's environment, the paths execvp would try and the sh fallback, made before fork
+     * (see pty_build_env and pty_build_candidates). A program that can't be found still forks, and
+     * the child exits with the errno execvp would have, as before. */
+    static char* const empty_env[] = { NULL };
+    char** built_env = NULL;
+    char* const* child_env;
+    if (flags & PTY_SPAWN_CLEAR_ENV) {
+        child_env = envp != NULL ? envp : empty_env;
+    } else {
+        built_env = pty_build_env(envp);
+        if (built_env == NULL) {
+            result.error = ENOMEM;
+            return result;
+        }
+        child_env = built_env;
+    }
+    int resolve_error = 0;
+    char** candidates = pty_build_candidates(file, child_env, &resolve_error);
+    if (candidates == NULL && resolve_error == ENOMEM) {
+        free(built_env);
+        result.error = ENOMEM;
+        return result;
+    }
+    char** sh_argv = candidates != NULL ? pty_build_sh_argv(argv) : NULL;
+
     int master_fd = -1;
     sigset_t all_signals, saved_mask;
     sigfillset(&all_signals);
     int mask_err = pthread_sigmask(SIG_BLOCK, &all_signals, &saved_mask);
     if (mask_err != 0) {
         /* saved_mask is unspecified on failure; spawning with an unknown mask is worse than not spawning. */
+        free(sh_argv);
+        free(candidates);
+        free(built_env);
         result.error = mask_err;
         return result;
     }
@@ -339,6 +590,13 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
         pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
     }
     
+    if (pid != 0) {
+        /* Parent: the child has its own copies now. */
+        free(sh_argv);
+        free(candidates);
+        free(built_env);
+    }
+
     if (pid == -1) {
         /* forkpty failed */
         result.error = spawn_errno;
@@ -371,56 +629,14 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
             }
         }
         
-        if (flags & PTY_SPAWN_CLEAR_ENV) {
-            /* Point environ at envp itself: no allocation between fork and exec, and execvp then both
-             * searches the caller's PATH and passes exactly these strings on. The array lives in the
-             * parent's memory, which the child has a copy of. */
-            static char* const empty_env[] = { NULL };
-            char** env = (char**)(envp != NULL ? envp : empty_env);
-#if defined(__APPLE__)
-            *_NSGetEnviron() = env;
-#else
-            environ = env;
-#endif
-            execvp(file, argv);
-            _exit(errno);
+        /* Only execve from here, with what the parent prepared; no getenv, setenv,
+         * malloc or PATH search after fork (see pty_build_env and pty_build_candidates). */
+        if (candidates == NULL) {
+            _exit(resolve_error);
         }
-
-        /* Set TERM environment variable if not already set */
-        if (getenv("TERM") == NULL) {
-            setenv("TERM", "xterm-256color", 0);
-        }
-        
-        /* Apply custom environment variables if provided */
-        if (envp != NULL) {
-            for (int i = 0; envp[i] != NULL; i++) {
-                /* Parse "KEY=VALUE" format */
-                char* eq = strchr(envp[i], '=');
-                if (eq != NULL) {
-                    size_t key_len = eq - envp[i];
-                    char* key = (char*)alloca(key_len + 1);
-                    memcpy(key, envp[i], key_len);
-                    key[key_len] = '\0';
-                    
-                    const char* value = eq + 1;
-                    
-                    if (value[0] == '\0') {
-                        /* Empty value means unset */
-                        unsetenv(key);
-                    } else {
-                        setenv(key, value, 1);
-                    }
-                }
-            }
-        }
-        
-        /* Execute the program */
-        execvp(file, argv);
-        
-        /* If we get here, execvp failed */
-        _exit(errno);
+        pty_exec_candidates(candidates, argv, child_env, sh_argv);
     }
-    
+
     /* Parent process */
     result.master_fd = master_fd;
     result.pid = pid;
