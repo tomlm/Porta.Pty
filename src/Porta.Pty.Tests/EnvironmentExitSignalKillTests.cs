@@ -136,6 +136,21 @@ namespace Porta.Pty.Tests
         }
 
         [TestMethod]
+        public async Task InheritEnvironmentDefault_EmptyTermRemovesTheDefaultTerm()
+        {
+            if (IsWindows)
+            {
+                Assert.Inconclusive("TERM is defaulted only on Unix.");
+            }
+
+            // The default TERM comes from the same merge as everything else, so an empty value removes it too.
+            var names = (await RunEnvAsync(new Dictionary<string, string> { ["TERM"] = string.Empty }, inherit: null)).Keys.ToList();
+
+            names.Should().NotContain("TERM", "an empty value must remove TERM like any other variable; the child saw [{0}]", string.Join(", ", names));
+            names.Should().Contain(ManagedOnlyVariable, "the rest of the parent's environment is still inherited");
+        }
+
+        [TestMethod]
         [DataRow(SIGKILL, DisplayName = "SIGKILL")]
         [DataRow(SIGSEGV, DisplayName = "SIGSEGV")]
         public async Task Unix_ChildKilledByASignal_ReportsExitSignal(int signal)

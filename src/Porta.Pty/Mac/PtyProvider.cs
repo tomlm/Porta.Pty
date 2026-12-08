@@ -26,12 +26,9 @@ namespace Porta.Pty.Mac
 
             // Convert environment dictionary to "KEY=VALUE" string array for native code
             // A clean environment always passes an array, empty or not: null would mean "inherit".
+            // With InheritEnvironment, SpawnAsync's merge already starts from PlatformServices' default TERM, so a TERM
+            // missing here was removed on purpose (an empty value) and must stay removed.
             IEnumerable<KeyValuePair<string, string>> environment = options.Environment ?? new Dictionary<string, string>();
-            if (options.InheritEnvironment && !environment.Any(kvp => kvp.Key == "TERM"))
-            {
-                // What the shim's inheriting path added: an inherited environment always has a TERM.
-                environment = environment.Append(new KeyValuePair<string, string>("TERM", "xterm-256color"));
-            }
 
             string?[] envp = environment
                 .Select(kvp => $"{kvp.Key}={kvp.Value}")
