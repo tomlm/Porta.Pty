@@ -26,14 +26,14 @@ namespace Porta.Pty.Mac
 
             // Convert environment dictionary to "KEY=VALUE" string array for native code
             // A clean environment always passes an array, empty or not: null would mean "inherit".
-            string?[]? envp = null;
-            if (options.Environment != null && (options.Environment.Count > 0 || !options.InheritEnvironment))
-            {
-                envp = options.Environment
-                    .Select(kvp => $"{kvp.Key}={kvp.Value}")
-                    .Concat(new string?[] { null }) // NULL-terminated
-                    .ToArray();
-            }
+            // With InheritEnvironment, SpawnAsync's merge already starts from PlatformServices' default TERM, so a TERM
+            // missing here was removed on purpose (an empty value) and must stay removed.
+            IEnumerable<KeyValuePair<string, string>> environment = options.Environment ?? new Dictionary<string, string>();
+
+            string?[] envp = environment
+                .Select(kvp => $"{kvp.Key}={kvp.Value}")
+                .Concat(new string?[] { null }) // NULL-terminated
+                .ToArray();
 
             var controlCharacters = new Dictionary<TermSpecialControlCharacter, sbyte>
             {
@@ -67,9 +67,10 @@ namespace Porta.Pty.Mac
 
             // Use native shim to spawn process - this avoids W^X issues
             // by performing fork+exec entirely in native code
-            var result = options.InheritEnvironment
-                ? pty_spawn(options.App, terminalArgs, envp, options.Cwd, ref term, ref winSize)
-                : pty_spawn_ex(options.App, terminalArgs, envp, options.Cwd, ref term, ref winSize, PTY_SPAWN_CLEAR_ENV);
+            // The child gets exactly options.Environment. With InheritEnvironment, PtyProvider.SpawnAsync has already
+            // merged the process environment with the given variables and removed those given an empty value, so
+            // the shim must not start again from the native environ: a removed variable would come back from it.
+            var result = pty_spawn_ex(options.App, terminalArgs, envp, options.Cwd, ref term, ref winSize, PTY_SPAWN_CLEAR_ENV);
 
             if (result.Pid == -1)
             {
