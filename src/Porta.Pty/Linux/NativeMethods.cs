@@ -191,6 +191,29 @@ namespace Porta.Pty.Linux
             ref PtyWinSize winsize,
             int flags);
 
+        [DllImport(LibPortaPty, SetLastError = true)]
+        internal static extern PtySpawnResult pty_spawn_gated_ready(
+            [MarshalAs(UnmanagedType.LPStr)] string file,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string?[] argv,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string?[]? envp,
+            [MarshalAs(UnmanagedType.LPStr)] string? workingDir,
+            ref PtyTermios termios,
+            ref PtyWinSize winsize,
+            int flags,
+            out int gateFd);
+
+        [DllImport(LibPortaPty, SetLastError = true)]
+        internal static extern int pty_request_ready(int gateFd);
+
+        [DllImport(LibPortaPty, SetLastError = true)]
+        internal static extern int pty_check_ready(int gateFd);
+
+        [DllImport(LibPortaPty, SetLastError = true)]
+        internal static extern int pty_release_exec(int gateFd);
+
+        [DllImport(LibPortaPty, SetLastError = true)]
+        internal static extern int pty_deny_exec(int gateFd);
+
         /// <summary>
         /// Resizes the PTY window.
         /// </summary>

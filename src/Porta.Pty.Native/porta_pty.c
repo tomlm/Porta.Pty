@@ -22,9 +22,14 @@
     #include <libproc.h>
 #else
     #include <pty.h>
+    #include <linux/magic.h>
+    #include <poll.h>
+    #include <sys/prctl.h>
+    #include <sys/vfs.h>
     #include <dirent.h>
     #include <stdio.h>
     #include <sys/epoll.h>
+    #include <sys/socket.h>
     #include <sys/syscall.h>
 
 /*
@@ -145,6 +150,26 @@ typedef struct {
  */
 static pthread_mutex_t pty_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
 
+#if defined(__linux__)
+/* An empty bind mount, or a different process's fd directory, can also yield a
+ * clean EOF. Require procfs and verify the links to the gate and directory itself. */
+static int pty_is_own_fd_dir(int dir)
+{
+    struct statfs fs;
+    if (syscall(SYS_fstatfs, dir, &fs) == -1 || fs.f_type != PROC_SUPER_MAGIC) return 0;
+    struct stat actual, listed;
+    if (fstat(3, &actual) == -1 || fstatat(dir, "3", &listed, 0) == -1 ||
+        !S_ISSOCK(actual.st_mode) || actual.st_dev != listed.st_dev || actual.st_ino != listed.st_ino) return 0;
+
+    char name[12];
+    char* start = name + sizeof(name);
+    *--start = '\0';
+    for (int n = dir; n > 0; n /= 10) *--start = (char)('0' + n % 10);
+    return fstat(dir, &actual) == 0 && fstatat(dir, start, &listed, 0) == 0 &&
+           actual.st_dev == listed.st_dev && actual.st_ino == listed.st_ino;
+}
+#endif
+
 /*
  * Keeps every descriptor above stderr from reaching the program: the forked child closes them before
  * exec on Linux, and marks them close-on-exec on macOS.
@@ -158,7 +183,7 @@ static pthread_mutex_t pty_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
  * (guarded_open_np, change_fdguard_np) raises EXC_GUARD and kills the child, while setting
  * close-on-exec is allowed, and exec then closes the descriptors itself.
  */
-static void pty_close_inherited_fds(void)
+static void pty_close_inherited_fds(int first)
 {
 #if defined(__APPLE__)
     struct proc_fdinfo fds[512];
@@ -166,7 +191,7 @@ static void pty_close_inherited_fds(void)
     if (bytes > 0) {
         int n = bytes / (int)sizeof(fds[0]);
         for (int i = 0; i < n; i++) {
-            if (fds[i].proc_fd > 2) {
+            if (fds[i].proc_fd >= first) {
                 fcntl(fds[i].proc_fd, F_SETFD, FD_CLOEXEC);
             }
         }
@@ -177,20 +202,29 @@ static void pty_close_inherited_fds(void)
         }
     }
 #else
+    const int gated = first > 3;
 #if defined(SYS_close_range)
-    if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+    if (syscall(SYS_close_range, (unsigned int)first, ~0U, 0U) == 0) {
         return;
     }
 #endif
     int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir >= 0) {
+        if (gated && !pty_is_own_fd_dir(dir)) _exit(EIO);
         char buf[4096];
         long n;
         int restart = 1;
         while (restart) {
             restart = 0;
-            lseek(dir, 0, SEEK_SET);
-            while ((n = syscall(SYS_getdents64, dir, buf, sizeof(buf))) > 0) {
+            int saw_gate = 0, saw_dir = 0;
+            if (lseek(dir, 0, SEEK_SET) == -1) {
+                n = -1;
+                break;
+            }
+            for (;;) {
+                n = syscall(SYS_getdents64, dir, buf, sizeof(buf));
+                if (n == -1 && errno == EINTR) continue;
+                if (n <= 0) break;
                 for (long off = 0; off < n;) {
                     unsigned short reclen = *(unsigned short*)(buf + off + 16);
                     const char* name = buf + off + 19;
@@ -202,21 +236,28 @@ static void pty_close_inherited_fds(void)
                     for (const char* c = name; *c >= '0' && *c <= '9'; c++) {
                         fd = fd * 10 + (*c - '0');
                     }
-                    if (fd > 2 && fd != dir) {
-                        close(fd);
+                    if (fd == 3) saw_gate = 1;
+                    if (fd == dir) saw_dir = 1;
+                    if (fd >= first && fd != dir) {
+                        if (close(fd) == -1 && gated) _exit(errno);
                         restart = 1;
                     }
                 }
             }
+            if (n < 0) break;
+            if (gated && !restart && (!saw_gate || !saw_dir)) _exit(EIO);
         }
-        close(dir);
-        return;
+        if (close(dir) == -1 && gated) _exit(errno);
+        if (n == 0) return;
     }
+    /* A lowered rlimit can leave higher fds open. Do not wait with an unverifiable
+     * set of descriptors, which might include another launch's gate. */
+    if (gated) _exit(EIO);
 #endif
     /* Walk the whole table: the last resort, and on macOS what follows a full listing. */
     struct rlimit rl;
     long max = (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) ? (long)rl.rlim_cur : 65536;
-    for (long fd = 3; fd < max; fd++) {
+    for (long fd = first; fd < max; fd++) {
 #if defined(__APPLE__)
         fcntl((int)fd, F_SETFD, FD_CLOEXEC);
 #else
@@ -458,14 +499,125 @@ static char** pty_build_sh_argv(char* const argv[])
     return sh_argv;
 }
 
-PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
+static pty_spawn_result_t pty_spawn_impl(
     const char* file,
     char* const argv[],
     char* const envp[],
     const char* working_dir,
     const pty_termios_t* termios_settings,
     const pty_winsize_t* winsize_settings,
-    int flags);
+    int flags,
+    int* gate_fd);
+
+PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
+    const char* file, char* const argv[], char* const envp[], const char* working_dir,
+    const pty_termios_t* termios_settings, const pty_winsize_t* winsize_settings, int flags)
+{
+    return pty_spawn_impl(file, argv, envp, working_dir, termios_settings, winsize_settings, flags, NULL);
+}
+
+#if defined(__linux__)
+/* Never reserve vacant stdio slots with temporary sockets. The host must keep stdio
+ * stable across spawn: no private mutex can serialize an unrelated close or dup2. */
+static int pty_open_gate(int pair[2])
+{
+    for (int fd = 0; fd <= STDERR_FILENO; fd++) {
+        if (fcntl(fd, F_GETFD) == -1) return -1;
+    }
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == -1) return -1;
+    if (pair[0] > STDERR_FILENO && pair[1] > STDERR_FILENO) return 0;
+    close(pair[0]);
+    close(pair[1]);
+    errno = EBADF;
+    return -1;
+}
+
+PTY_EXPORT pty_spawn_result_t pty_spawn_gated_ready(
+    const char* file, char* const argv[], char* const envp[], const char* working_dir,
+    const pty_termios_t* termios_settings, const pty_winsize_t* winsize_settings, int flags,
+    int* gate_fd)
+{
+    if (gate_fd == NULL) return (pty_spawn_result_t){ -1, -1, EINVAL };
+    *gate_fd = -1;
+    /* Automatic collection would let a dead child's PID be reused during the callback. */
+    struct sigaction action;
+    if (sigaction(SIGCHLD, NULL, &action) == -1) return (pty_spawn_result_t){ -1, -1, errno };
+    if (action.sa_handler == SIG_IGN || (action.sa_flags & SA_NOCLDWAIT)) {
+        return (pty_spawn_result_t){ -1, -1, ECHILD };
+    }
+    return pty_spawn_impl(file, argv, envp, working_dir, termios_settings, winsize_settings, flags, gate_fd);
+}
+
+static int pty_send_byte(int fd, char byte)
+{
+    ssize_t sent;
+    do {
+        sent = send(fd, &byte, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent == -1 && errno == EINTR);
+    return sent == 1 ? 0 : -1;
+}
+
+PTY_EXPORT int pty_request_ready(int gate_fd)
+{
+    return pty_send_byte(gate_fd, 'R');
+}
+
+PTY_EXPORT int pty_release_exec(int gate_fd)
+{
+    return pty_send_byte(gate_fd, 'G');
+}
+
+/* Unlike close, shutdown denies permission even if an unrelated fork holds a duplicate. */
+PTY_EXPORT int pty_deny_exec(int gate_fd)
+{
+    int rc;
+    do {
+        rc = shutdown(gate_fd, SHUT_WR);
+    } while (rc == -1 && errno == EINTR);
+    return rc;
+}
+
+PTY_EXPORT int pty_check_ready(int gate_fd)
+{
+    char reply;
+    ssize_t n = recv(gate_fd, &reply, 1, MSG_DONTWAIT);
+    if (n == 1 && reply == 'A') return 0;
+    if (n >= 0) errno = EPROTO;
+    return -1;
+}
+
+/* The process pidfd is inherited across PID namespaces, where getppid() can be
+ * zero. Older kernels can only verify a parent visible in the same namespace.
+ * Liveness is not authentication: other forks must leave inherited sockets idle. */
+static void pty_wait_for_permission(pid_t parent, int parent_fd)
+{
+    struct pollfd fds[] = {
+        { .fd = 3, .events = POLLIN },
+        { .fd = parent_fd, .events = POLLIN }
+    };
+    int ready = 0;
+    while (parent_fd >= 0 || getppid() == parent) {
+        int rc = poll(fds, 2, 250);
+        if (rc == 0 || (rc == -1 && errno == EINTR)) continue;
+        if (rc == -1 || fds[1].revents || !(fds[0].revents & POLLIN)) break;
+        char permission;
+        ssize_t n = recv(3, &permission, 1, MSG_DONTWAIT);
+        if (n == -1 && errno == EINTR) continue;
+        if (n != 1 || (parent_fd < 0 && getppid() != parent)) break;
+        if (!ready) {
+            if (permission != 'R' || pty_send_byte(3, 'A') == -1) break;
+            ready = 1;
+            continue;
+        }
+        if (permission != 'G') break;
+        if (syscall(SYS_prctl, PR_SET_PDEATHSIG, 0L, 0L, 0L, 0L) == -1) _exit(errno);
+        if (parent_fd >= 0 && close(parent_fd) == -1) _exit(errno);
+        if (close(3) == -1) _exit(errno);
+        return;
+    }
+    _exit(ECANCELED);
+}
+#endif
 
 PTY_EXPORT pty_spawn_result_t pty_spawn(
     const char* file,
@@ -478,14 +630,15 @@ PTY_EXPORT pty_spawn_result_t pty_spawn(
     return pty_spawn_ex(file, argv, envp, working_dir, termios_settings, winsize_settings, 0);
 }
 
-PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
+static pty_spawn_result_t pty_spawn_impl(
     const char* file,
     char* const argv[],
     char* const envp[],
     const char* working_dir,
     const pty_termios_t* termios_settings,
     const pty_winsize_t* winsize_settings,
-    int flags)
+    int flags,
+    int* gate_fd)
 {
     pty_spawn_result_t result = { -1, -1, 0 };
     
@@ -578,8 +731,42 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
         return result;
     }
     pthread_mutex_lock(&pty_spawn_lock);
-    pid_t pid = forkpty(&master_fd, NULL, term_ptr, ws_ptr);
-    int spawn_errno = errno;
+    pid_t pid;
+    int spawn_errno;
+#if defined(__linux__)
+    /* Serializes this library's forks only. A foreign fork can inherit either endpoint. */
+    pid_t parent = gate_fd != NULL ? getpid() : 0;
+    int parent_fd = -1;
+    int pair[2];
+    if (gate_fd != NULL && pty_open_gate(pair) == -1) {
+        pid = -1;
+        spawn_errno = errno;
+    } else
+#else
+    (void)gate_fd;
+#endif
+    {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+        if (gate_fd != NULL) {
+            parent_fd = (int)syscall(SYS_pidfd_open, parent, 0);
+            if (parent_fd >= 0 && parent_fd < 5) {
+                int high = fcntl(parent_fd, F_DUPFD_CLOEXEC, 5);
+                close(parent_fd);
+                parent_fd = high;
+            }
+        }
+#endif
+        pid = forkpty(&master_fd, NULL, term_ptr, ws_ptr);
+        spawn_errno = errno;
+#if defined(__linux__)
+        if (gate_fd != NULL && pid != 0) {
+            if (parent_fd >= 0) close(parent_fd);
+            close(pair[1]);
+            if (pid == -1) close(pair[0]);
+            else *gate_fd = pair[0];
+        }
+#endif
+    }
     if (pid > 0) {
         /* Still under the lock, so no other terminal's child can inherit it from here on. */
         fcntl(master_fd, F_SETFD, FD_CLOEXEC);
@@ -620,7 +807,28 @@ PTY_EXPORT pty_spawn_result_t pty_spawn_ex(
         }
         pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
 
-        pty_close_inherited_fds();
+#if defined(__linux__)
+        if (gate_fd != NULL) {
+            /* Linux ties PDEATHSIG to a thread. Wake a stopped child to check process
+             * liveness, never kill it just because the spawning worker went away. */
+            if (syscall(SYS_prctl, PR_SET_PDEATHSIG, (long)SIGCONT, 0L, 0L, 0L) == -1) _exit(errno);
+            /* Keep only the gate and optional process pidfd while waiting. */
+            if (close(pair[0]) == -1) _exit(errno);
+            if (pair[1] != 3) {
+                if (dup2(pair[1], 3) == -1) _exit(errno);
+                if (close(pair[1]) == -1) _exit(errno);
+            }
+            if (parent_fd >= 0) {
+                if (dup2(parent_fd, 4) == -1 || close(parent_fd) == -1) _exit(errno);
+                parent_fd = 4;
+            }
+            pty_close_inherited_fds(parent_fd >= 0 ? 5 : 4);
+            pty_wait_for_permission(parent, parent_fd);
+        } else
+#endif
+        {
+            pty_close_inherited_fds(3);
+        }
 
         /* Change working directory if specified */
         if (working_dir != NULL && working_dir[0] != '\0') {

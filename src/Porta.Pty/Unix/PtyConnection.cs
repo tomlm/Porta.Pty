@@ -79,6 +79,11 @@ namespace Porta.Pty.Unix
         /// <param name="pid">The id of the spawned process.</param>
         /// <param name="useAsyncIo">Whether async reads and writes should avoid holding a thread.</param>
         public PtyConnection(int controller, int pid, bool useAsyncIo)
+            : this(controller, pid, useAsyncIo, deferWatcher: false)
+        {
+        }
+
+        protected PtyConnection(int controller, int pid, bool useAsyncIo, bool deferWatcher)
         {
             if (useAsyncIo)
             {
@@ -125,23 +130,61 @@ namespace Porta.Pty.Unix
             this.useAsyncIo = useAsyncIo;
             this.controller = controller;
             this.pid = pid;
-            if (useAsyncIo)
+            if (!deferWatcher) this.StartWatcher();
+        }
+
+        protected void StartWatcher(Action? commit = null)
+        {
+            int pid = this.pid;
+            if (this.useAsyncIo)
             {
                 // One reaper for the whole process instead of a thread apiece. This is the half that
                 // actually moves the number: making reads threadless still left a watcher per
                 // connection blocked in waitpid.
-                PtyReaper.Instance.Register(pid, this.ReapNoHang, this.OnChildExited);
+                if (commit != null)
+                {
+                    PtyReaper.Instance.RegisterGated(pid, this.ReapNoHang, this.OnChildExited, commit);
+                }
+                else
+                {
+                    PtyReaper.Instance.Register(pid, this.ReapNoHang, this.OnChildExited);
+                }
+            }
+            else if (commit != null)
+            {
+                this.StartGatedThread(commit);
             }
             else
             {
-                var childWatcherThread = new Thread(this.ChildWatcherThreadProc)
-                {
-                    IsBackground = true,
-                    Priority = ThreadPriority.Lowest,
-                    Name = $"Watcher thread for child process {pid}",
-                };
+                this.CreateWatcher(this.ChildWatcherThreadProc).Start();
+            }
+        }
 
-                childWatcherThread.Start();
+        private Thread CreateWatcher(ThreadStart start) => new Thread(start)
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.Lowest,
+            Name = $"Watcher thread for child process {this.pid}",
+        };
+
+        private void StartGatedThread(Action commit)
+        {
+            // Even the fallback blocking waitpid must not run until ownership transfers.
+            // Start is fallible, so start the thread first and let it leave on rollback.
+            bool committed = false;
+            lock (this.signalGate)
+            {
+                this.CreateWatcher(() =>
+                {
+                    lock (this.signalGate)
+                    {
+                        if (!committed) return;
+                    }
+
+                    this.ChildWatcherThreadProc();
+                }).Start();
+                commit();
+                committed = true;
             }
         }
 
@@ -433,6 +476,9 @@ namespace Porta.Pty.Unix
         {
             lock (this.signalGate)
             {
+                // Another collector may already have freed this PID for reuse.
+                if (this.reaped) return PtyReaper.Deferred;
+
                 if (this.reapHolds > 0)
                 {
                     // Probed rather than collected: waitpid here would free the pid, and the group id

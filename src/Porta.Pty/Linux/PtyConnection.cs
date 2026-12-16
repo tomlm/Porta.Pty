@@ -37,6 +37,13 @@ namespace Porta.Pty.Linux
             return this.SignalChild(SIGHUP);
         }
 
+        internal PtyConnection(int controller, int pid, bool useAsyncIo, bool deferWatcher)
+            : base(controller, pid, useAsyncIo, deferWatcher)
+        {
+        }
+
+        internal void WatchAndCommit(System.Action commit) => this.StartWatcher(commit);
+
         /// <inheritdoc/>
         protected override int SendSignal(int pid, int signal) => pty_kill(pid, signal);
 
