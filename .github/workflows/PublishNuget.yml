@@ -1,5 +1,10 @@
 name: Publish Nuget
 
+# The patch number is not bumped by hand. A release publishes one past the highest <major>.<minor>.N
+# already on nuget.org, so 2.2.5 published means the next release is 2.2.6. The csproj <Version> is a
+# floor: raise it to 2.3.0 or 3.0.0 to start a new minor or major, and that is the next release
+# (provided it is not on nuget.org already).
+#
 # Checking "prerelease" publishes the SAME build under <version>-rcNNN, so a package can be consumed for
 # real -- restored from nuget.org, resolved through runtimes/, staged through buildTransitive/ -- before
 # the version consumers get is spent.
@@ -8,16 +13,16 @@ name: Publish Nuget
 # cannot observe any packaging behaviour at all. scripts/verify-consumer.sh and
 # Verify-ConPtyConsumerStaging.ps1 close most of it from a LOCAL feed; a prerelease closes the rest.
 #
-# The only differences a prerelease makes are the package version and fail-if-exists. Every other step
-# is shared, because a prerelease that is built differently from the release is not a test of the
-# release. The rc number auto-increments -- 2.0.0-rc001, rc002, ... -- so it can be run as many times
-# as it takes without picking a number by hand or colliding with one already spent.
+# The only difference a prerelease makes is the package version. Every other step is shared, because
+# a prerelease that is built differently from the release is not a test of the release. The rc number
+# auto-increments -- 2.2.6-rc001, rc002, ... -- so it can be run as many times as it takes without
+# picking a number by hand or colliding with one already spent.
 
 on:
   workflow_dispatch:
     inputs:
       prerelease:
-        description: 'Prerelease: publish <version>-rcNNN instead of <version>'
+        description: 'Prerelease: publish <next version>-rcNNN instead of <next version>'
         type: boolean
         default: false
 
@@ -180,80 +185,92 @@ jobs:
           echo "Native libraries included in package:"
           find src/Porta.Pty.Native/output/runtimes -type f -name "*.so" -o -name "*.dylib"
 
-      # The base version is READ from the csproj rather than taken as an input, so a prerelease can
-      # never be published for a version the branch does not actually declare -- which is the one way
-      # a "test the package before the real push" step could test the wrong thing entirely.
+      # Every run asks nuget.org for the next unused number, rather than using github.run_number, which
+      # skips numbers and starts over unrelated to what was actually published.
       #
-      # The counter comes from nuget.org rather than from github.run_number, which would skip and
-      # would restart at nothing to do with the versions actually published. The question being asked
-      # is "what is the next unused 2.0.0-rc*", and only nuget.org knows that.
+      # release: the csproj <Version> (the floor), or, if nuget.org already has that <major>.<minor>,
+      #   one past the highest stable patch there. Only <major>.<minor>.N is counted, so publishing a
+      #   2.2 servicing release after 3.0 has shipped still gets the next 2.2.N.
+      # package: release, or for a prerelease release-rcNNN, numbered the same way. An rc is a
+      #   preview of the NEXT release (2.2.6-rc001 after 2.2.5 shipped), so the csproj never has to be
+      #   bumped ahead of time for a prerelease to come before its release.
       #
       # rc001, NOT rc.001. SemVer forbids leading zeroes in a DOTTED numeric identifier, and NuGet
-      # enforces it: `2.0.0-rc.001` fails to pack outright with "is not a valid version string".
-      # Without the dot the whole label is one alphanumeric identifier, which is legal and which also
-      # keeps the padding meaningful -- these sort lexically, so rc009 < rc010 only because of it.
-      - name: Compute the next prerelease version
-        if: ${{ inputs.prerelease }}
+      # enforces it: `2.0.0-rc.001` fails to pack with "is not a valid version string". Without the
+      # dot the label is one alphanumeric identifier, which is legal, and the zero padding makes the
+      # labels sort correctly as text: rc009 < rc010.
+      - name: Compute the version
         id: version
         run: |
           set -euo pipefail
 
           csproj=src/Porta.Pty/Porta.Pty.csproj
-          base=$(grep -oP '(?<=<Version>)[^<]+' "$csproj" | head -1)
-          if [ -z "$base" ]; then
-            echo "::error::no <Version> element in $csproj"
+          floor=$(grep -oP '(?<=<Version>)[^<]+' "$csproj" | head -1 || true)
+          if ! [[ "$floor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$csproj needs <Version>major.minor.patch</Version>, found '${floor}'"
             exit 1
           fi
+          IFS=. read -r major minor patch <<< "$floor"
 
           # Flat container, which lists every version of the id in lowercase. A 404 means the id has
           # never been published at all, which is a legitimate answer of "none". Anything else is the
-          # API failing, and guessing 001 through a failed lookup would republish over real versions.
+          # API failing, and guessing a number through a failed lookup would collide with real versions.
           index="https://api.nuget.org/v3-flatcontainer/porta.pty/index.json"
           status=$(curl -sS -o versions.json -w '%{http_code}' "$index" || echo 000)
-
           case "$status" in
             200) ;;
             404) echo '{"versions":[]}' > versions.json ;;
             *) echo "::error::nuget.org returned $status for $index"; exit 1 ;;
           esac
 
-          # Prefix match plus an all-digits tail, rather than a regex built out of $base -- the base
-          # version contains dots, and the escaping is one more thing to get wrong silently. Unlisted
-          # versions are still listed here, which is correct: they occupy the number either way.
-          prefix="$base-rc"
-          latest=$(jq -r '.versions[]' versions.json \
-            | awk -v p="$prefix" 'index($0, p) == 1 {
-                  tail = substr($0, length(p) + 1)
-                  if (tail ~ /^[0-9]+$/) { print tail + 0 }
-                }' \
-            | sort -n | tail -1)
+          # Highest all-digits tail after a literal prefix. Matching on a prefix, rather than a regex
+          # built from a version string, avoids having to escape its dots. Unlisted versions are
+          # included, which is right: an unlisted version still uses up its number.
+          highest_after() {
+            jq -r '.versions[]' versions.json \
+              | awk -v p="$1" 'index($0, p) == 1 {
+                    tail = substr($0, length(p) + 1)
+                    if (tail ~ /^[0-9]+$/) { print tail + 0 }
+                  }' \
+              | sort -n | tail -1
+          }
 
-          # 10# forces base 10. Without it $(( 008 + 1 )) is a fatal "value too great for base",
-          # because the padding that makes these sort makes them look octal to the shell.
-          next=$(printf '%03d' "$(( 10#${latest:-0} + 1 ))")
+          # 10# forces base 10, so a padded number such as 008 is not read as octal.
+          top_patch=$(highest_after "$major.$minor.")
+          if [ -n "$top_patch" ] && (( 10#$top_patch >= 10#$patch )); then
+            patch=$(( 10#$top_patch + 1 ))
+          fi
+          release="$major.$minor.$patch"
 
-          echo "version=$prefix$next" >> "$GITHUB_OUTPUT"
-          echo "release version in $csproj: $base"
-          echo "highest published $prefix*: ${latest:-none}"
-          echo "publishing: $prefix$next"
+          package="$release"
+          if [ '${{ inputs.prerelease }}' = 'true' ]; then
+            top_rc=$(highest_after "$release-rc")
+            package="$release-rc$(printf '%03d' "$(( 10#${top_rc:-0} + 1 ))")"
+          fi
+
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "csproj floor: $floor"
+          echo "highest published $major.$minor.N: ${top_patch:-none}"
+          echo "publishing: $package"
 
       - name: Restore dependencies
         run: dotnet restore src/Porta.Pty.sln
 
-      # For a prerelease, PackageVersion, NOT Version: it moves the package version alone and leaves
-      # AssemblyVersion and FileVersion where the csproj put them, so the prerelease assembly is
-      # binary-identical to the release one. Version would drag all three along and make them different
-      # builds -- which would mean the thing being tested is not the thing being shipped.
+      # Version is set to the RELEASE number on every run, and PackageVersion to what is actually
+      # published. That way a prerelease and its release build the same assembly (FileVersion and
+      # InformationalVersion both come from Version) and differ only in the package label, so what
+      # the rc tests is what ships. AssemblyVersion is set explicitly in the csproj and stays put.
       #
-      # Passed to BUILD as well as pack, because GeneratePackageOnBuild is on: the build produces a
-      # package too, and `pack --no-build` reuses what the build laid down. Passing it to only one of
-      # the two is how the two disagree. Empty for a release, which packs the csproj's version.
+      # These go to BUILD as well as pack, because GeneratePackageOnBuild is on: the build also
+      # creates a package, and `pack --no-build` reuses what the build produced. If only one of the
+      # two got them, the two would disagree.
       - name: Build
-        run: dotnet build src/Porta.Pty.sln -c Release --no-restore ${{ inputs.prerelease && format('-p:PackageVersion={0}', steps.version.outputs.version) || '' }}
+        run: dotnet build src/Porta.Pty.sln -c Release --no-restore -p:Version=${{ steps.version.outputs.release }} -p:PackageVersion=${{ steps.version.outputs.package }}
 
       - name: dotnet pack
         run: |
-          dotnet pack --no-build src/Porta.Pty.sln -c Release -o packages --include-symbols --property WarningLevel=0 ${{ inputs.prerelease && format('-p:PackageVersion={0}', steps.version.outputs.version) || '' }}
+          dotnet pack --no-build src/Porta.Pty.sln -c Release -o packages --include-symbols --property WarningLevel=0 -p:Version=${{ steps.version.outputs.release }} -p:PackageVersion=${{ steps.version.outputs.package }}
 
       - name: List package contents
         run: |
@@ -268,32 +285,31 @@ jobs:
         with:
           user: thermous
 
-      # fail-if-exists is true for a prerelease, and the difference matters precisely because a
-      # prerelease picks its own version. The counter is read from nuget.org, and nuget.org takes a
-      # minute or two to index a push -- so two runs in quick succession can both compute the same
-      # number. Swallowing that would report a successful publish of a package that was never
-      # uploaded, and the whole point is to test what actually got published. Failing loudly costs a
-      # re-run, by which time the index has caught up.
+      # fail-if-exists is always on, because every run computes its own version from nuget.org, and
+      # nuget.org can take a minute or two to index a push. Two runs close together can therefore
+      # pick the same number. Ignoring that would report a publish that never actually uploaded;
+      # failing costs only a re-run, by which time the index has caught up.
       - name: Publish NuGet and symbols
         id: nuget-push
         uses: edumserrano/nuget-push@v1
         with:
           api-key: '${{ steps.nuget-login.outputs.NUGET_API_KEY }}'
           working-directory: 'packages'
-          fail-if-exists: ${{ inputs.prerelease }}
+          fail-if-exists: true
 
       - name: Summary
-        if: ${{ inputs.prerelease }}
         run: |
-          version='${{ steps.version.outputs.version }}'
+          version='${{ steps.version.outputs.package }}'
           {
             echo "### Published \`Porta.Pty $version\`"
             echo
-            echo "Consume it with an explicit version -- NuGet does not resolve prereleases otherwise:"
-            echo '```'
-            echo "dotnet add package Porta.Pty --version $version"
-            echo '```'
-            echo
-            echo "The next prerelease takes the next number on its own. It may need a minute or two"
-            echo "first: the counter comes from nuget.org, which does not index a push instantly."
+            if [ '${{ inputs.prerelease }}' = 'true' ]; then
+              echo "Consume it with an explicit version -- NuGet does not resolve prereleases otherwise:"
+              echo '```'
+              echo "dotnet add package Porta.Pty --version $version"
+              echo '```'
+              echo
+            fi
+            echo "The next run takes the next number on its own. Wait a minute or two first:"
+            echo "the number comes from nuget.org, which does not index a push instantly."
           } >> "$GITHUB_STEP_SUMMARY"
