@@ -42,6 +42,8 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.Console.ConPTY" Version="1.24.260710001" GeneratePathProperty="true" />
+    <PackageReference Include="Patina.NET" Version="3.0.1" PrivateAssets="all" />
+    <PackageReference Include="Patina.Annotations" Version="3.0.1" />
   </ItemGroup>
 
   <ItemGroup>

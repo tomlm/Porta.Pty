@@ -9,6 +9,7 @@ namespace Porta.Pty.Windows
     using System.Runtime.InteropServices;
     using System.Runtime.Versioning;
     using Microsoft.Win32.SafeHandles;
+    using Patina;
 
     /// <summary>
     /// A connection to a pseudoterminal spawned by native windows APIs.
@@ -37,38 +38,55 @@ namespace Porta.Pty.Windows
         /// <summary>
         /// Initializes a new instance of the <see cref="PseudoConsoleConnection"/> class.
         /// </summary>
-        /// <param name="handles">The set of handles associated with the pseudoconsole.</param>
-        public PseudoConsoleConnection(PseudoConsoleConnectionHandles handles)
+        /// <param name="handles">The set of handles associated with the pseudoconsole. The connection
+        /// owns them from the moment it is called, including when it throws: it releases them itself
+        /// on that path, so the caller must not.</param>
+        public PseudoConsoleConnection([Owns] PseudoConsoleConnectionHandles handles)
         {
-            // Use FileStream with the pipe handles for direct access
-            // This avoids the buffering issues that can occur with AnonymousPipeClientStream
-            Stream reader = new FileStream(
-                new SafeFileHandle(handles.OutPipeOurSide.DangerousGetHandle(), ownsHandle: false),
-                System.IO.FileAccess.Read,
-                bufferSize: 0,  // No buffering
-                isAsync: handles.UseAsyncIo);
+            try
+            {
+                // Use FileStream with the pipe handles for direct access
+                // This avoids the buffering issues that can occur with AnonymousPipeClientStream
+                Stream reader = new FileStream(
+                    new SafeFileHandle(handles.OutPipeOurSide.DangerousGetHandle(), ownsHandle: false),
+                    System.IO.FileAccess.Read,
+                    bufferSize: 0,  // No buffering
+                    isAsync: handles.UseAsyncIo);
 
-            // Paired with PtyProvider.AnswerDeviceAttributes, and gated on the same condition it is:
-            // out-of-band ConPTY is the only one that asks, we answer for the consumer, and so the
-            // consumer must not see the question. A consumer that is a terminal emulator would
-            // otherwise answer it too, and the second answer reaches the child as keyboard input.
-            // Keep the two in step: whoever stops answering must stop hiding the query as well.
-            this.ReaderStream = handles.PseudoConsoleHandle.AsksStartupDeviceAttributes
-                ? new StartupDa1FilterStream(reader)
-                : reader;
+                // Paired with PtyProvider.AnswerDeviceAttributes, and gated on the same condition it is:
+                // out-of-band ConPTY is the only one that asks, we answer for the consumer, and so the
+                // consumer must not see the question. A consumer that is a terminal emulator would
+                // otherwise answer it too, and the second answer reaches the child as keyboard input.
+                // Keep the two in step: whoever stops answering must stop hiding the query as well.
+                this.ReaderStream = handles.PseudoConsoleHandle.AsksStartupDeviceAttributes
+                    ? new StartupDa1FilterStream(reader)
+                    : reader;
 
+                this.WriterStream = new FileStream(
+                    new SafeFileHandle(handles.InPipeOurSide.DangerousGetHandle(), ownsHandle: false),
+                    System.IO.FileAccess.Write,
+                    bufferSize: 0,  // No buffering - writes go directly to pipe
+                    isAsync: handles.UseAsyncIo);
 
-            this.WriterStream = new FileStream(
-                new SafeFileHandle(handles.InPipeOurSide.DangerousGetHandle(), ownsHandle: false),
-                System.IO.FileAccess.Write,
-                bufferSize: 0,  // No buffering - writes go directly to pipe
-                isAsync: handles.UseAsyncIo);
+                this.handles = handles;
+                this.Pid = handles.Pid;
 
-            this.handles = handles;
-            this.Pid = handles.Pid;
-            this.process = Process.GetProcessById(this.Pid);
-            this.process.Exited += this.Process_Exited;
-            this.process.EnableRaisingEvents = true;
+                // Can throw: GetProcessById reports a process that has already exited as not running.
+                this.process = Process.GetProcessById(this.Pid);
+                this.process.Exited += this.Process_Exited;
+                this.process.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                // This constructor owns the handles, so a failure here is ours to clean up; the caller
+                // has already let go of them. Leaking them would strand a conhost.exe or OpenConsole.exe
+                // and a suspended-then-resumed child outside any job.
+                this.process?.Dispose();
+                this.WriterStream?.Dispose();
+                this.ReaderStream?.Dispose();
+                ReleaseHandles(handles);
+                throw;
+            }
         }
 
         /// <inheritdoc/>
@@ -113,23 +131,7 @@ namespace Porta.Pty.Windows
 
             if (this.handles != null)
             {
-                // Step 1: Close the pseudo console first (calls ClosePseudoConsole)
-                // This signals conhost.exe to shut down gracefully
-                this.handles.PseudoConsoleHandle?.Dispose();
-
-                // Step 2: Close the pipes
-                // Close our side of the pipes - this will cause any pending reads to complete
-                this.handles.InPipeOurSide?.Dispose();
-                this.handles.OutPipeOurSide?.Dispose();
-
-                // Step 3: Close process and thread handles
-                this.handles.MainThreadHandle?.Dispose();
-                this.handles.ProcessHandle?.Dispose();
-
-                // Step 4: Dispose the job object last - this will terminate any remaining
-                // child processes due to JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                this.handles.JobObjectHandle?.Dispose();
-
+                ReleaseHandles(this.handles);
                 this.handles = null;
             }
 
@@ -143,6 +145,30 @@ namespace Porta.Pty.Windows
 
         /// <inheritdoc/>
         public bool HasExited => this.process.HasExited;
+
+        /// <summary>
+        /// Closes the handles in the order ConPTY needs. Shared by <see cref="Dispose"/> and by the
+        /// constructor's failure path.
+        /// </summary>
+        private static void ReleaseHandles(PseudoConsoleConnectionHandles handles)
+        {
+            // Step 1: Close the pseudo console first (calls ClosePseudoConsole)
+            // This signals conhost.exe to shut down gracefully
+            handles.PseudoConsoleHandle?.Dispose();
+
+            // Step 2: Close the pipes
+            // Close our side of the pipes - this will cause any pending reads to complete
+            handles.InPipeOurSide?.Dispose();
+            handles.OutPipeOurSide?.Dispose();
+
+            // Step 3: Close process and thread handles
+            handles.MainThreadHandle?.Dispose();
+            handles.ProcessHandle?.Dispose();
+
+            // Step 4: Dispose the job object last - this will terminate any remaining
+            // child processes due to JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            handles.JobObjectHandle?.Dispose();
+        }
 
         /// <inheritdoc/>
         public void Kill()
@@ -250,13 +276,13 @@ namespace Porta.Pty.Windows
             /// <param name="jobObjectHandle">the handle to the job object that manages process lifetime.</param>
             /// <param name="useAsyncIo">whether the local pipe handles support overlapped I/O.</param>
             public PseudoConsoleConnectionHandles(
-                SafeFileHandle inPipeOurSide,
-                SafeFileHandle outPipeOurSide,
-                PseudoConsole pseudoConsoleHandle,
-                SafeFileHandle processHandle,
+                [Owns] SafeFileHandle inPipeOurSide,
+                [Owns] SafeFileHandle outPipeOurSide,
+                [Owns] PseudoConsole pseudoConsoleHandle,
+                [Owns] SafeFileHandle processHandle,
                 int pid,
-                SafeFileHandle mainThreadHandle,
-                SafeFileHandle jobObjectHandle,
+                [Owns] SafeFileHandle mainThreadHandle,
+                [Owns] SafeFileHandle jobObjectHandle,
                 bool useAsyncIo)
             {
                 this.InPipeOurSide = inPipeOurSide;
