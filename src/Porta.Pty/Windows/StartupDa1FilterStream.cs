@@ -7,6 +7,7 @@ namespace Porta.Pty.Windows
     using System.IO;
     using System.Threading;
     using System.Threading.Tasks;
+    using Patina;
 
     /// <summary>
     /// Hides the one startup query that <see cref="PtyProvider"/> has already answered on the
@@ -67,7 +68,7 @@ namespace Porta.Pty.Windows
         /// Initializes a new instance of the <see cref="StartupDa1FilterStream"/> class.
         /// </summary>
         /// <param name="inner">The pseudoconsole output stream to filter.</param>
-        public StartupDa1FilterStream(Stream inner)
+        public StartupDa1FilterStream([Owns] Stream inner)
         {
             this.inner = inner ?? throw new ArgumentNullException(nameof(inner));
         }

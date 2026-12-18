@@ -270,7 +270,7 @@ namespace Porta.Pty.Windows
         {
             // Create a Job Object to ensure child processes are killed when the terminal exits.
             // This prevents zombie ConPTY sessions by using JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-            SafeFileHandle jobObjectHandle = JobObject.Create();
+            SafeFileHandle? jobObjectHandle = JobObject.Create();
 
             // Declared out here so the catch can close it. Vanara's SafeHPCON had a finalizer, which
             // covered this by accident; PseudoConsole is a plain IDisposable, so the failure path has
@@ -434,6 +434,9 @@ namespace Porta.Pty.Windows
                         throw new InvalidOperationException($"Could not start terminal process {commandLine.ToString()}: {exception.Message}", exception);
                     }
 
+                    // Read before the handoff below: from there on the connection owns the console.
+                    bool asksStartupDeviceAttributes = pseudoConsole.AsksStartupDeviceAttributes;
+
                     var connectionOptions = new PseudoConsoleConnection.PseudoConsoleConnectionHandles(
                         inPipeOurSide,
                         outPipeOurSide,
@@ -444,8 +447,17 @@ namespace Porta.Pty.Windows
                         jobObjectHandle,
                         options.UseAsyncIo);
 
+                    // Ownership has moved to the connection, which releases the handles itself if its
+                    // constructor throws. Clear them here so the catch below cannot close them twice.
+                    inPipeOurSide = null;
+                    outPipeOurSide = null;
+                    pseudoConsole = null;
+                    processHandle = null;
+                    mainThreadHandle = null;
+                    jobObjectHandle = null;
+
                     var result = new PseudoConsoleConnection(connectionOptions);
-                    AnswerDeviceAttributes(result, pseudoConsole);
+                    AnswerDeviceAttributes(result, asksStartupDeviceAttributes);
                     return Task.FromResult<IPtyConnection>(result);
                 }
                 finally
@@ -574,13 +586,13 @@ namespace Porta.Pty.Windows
         /// <para>Never fatal. If this write fails the terminal still works; it simply pays the timeout
         /// it would have paid anyway.</para>
         /// </summary>
-        private static void AnswerDeviceAttributes(IPtyConnection connection, PseudoConsole pseudoConsole)
+        private static void AnswerDeviceAttributes(IPtyConnection connection, bool asksStartupDeviceAttributes)
         {
             // Whether it ASKS, not whether it was selected: conpty.dll with no OpenConsole.exe beside
             // it falls back to conhost and asks nothing, and an answer to a question nobody asked is
             // just bytes on the child's stdin. PseudoConsoleConnection hides the query on the same
             // condition -- see AsksStartupDeviceAttributes.
-            if (!pseudoConsole.AsksStartupDeviceAttributes)
+            if (!asksStartupDeviceAttributes)
             {
                 return;
             }
