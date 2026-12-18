@@ -7,12 +7,14 @@ namespace Porta.Pty.Tests
     using System.Collections.Generic;
     using System.Diagnostics;
     using System.IO;
+    using System.IO.Pipes;
     using System.Linq;
     using System.Runtime.InteropServices;
     using System.Text;
     using System.Text.RegularExpressions;
     using System.Threading;
     using System.Threading.Tasks;
+    using Microsoft.Win32.SafeHandles;
 
     /// <summary>
     /// <see cref="PtyOptions.InheritEnvironment"/>, <see cref="IPtyConnection.ExitSignal"/> and
@@ -525,56 +527,16 @@ namespace Porta.Pty.Tests
         }
 
         /// <summary>
-        /// The job object holds the pty child and everything it starts, so terminating it ends a grandchild
-        /// too. The grandchild is a second PowerShell started with -NoNewWindow, which keeps it on the
-        /// pseudoconsole and in the job.
+        /// The job object holds the pty child and everything it starts, so terminating it ends a grandchild too.
         /// </summary>
         [TestMethod]
-        public async Task Windows_KillAsync_EndsTheChildAndItsGrandchild()
-        {
-            RequireWindows();
-
-            using var terminal = await SpawnWindowsGrandchildParentAsync();
-            int grandchild = await ReadGrandchildPidAsync(terminal);
-
-            try
-            {
-                await terminal.KillAsync(entireProcessTree: true);
-
-                terminal.WaitForExit(TestTimeoutMs).Should().BeTrue("terminating the job ends the child");
-                (await WaitUntilGoneAsync(grandchild)).Should().BeTrue(
-                    "the grandchild (pid {0}) is in the child's job object and should end with it", grandchild);
-            }
-            finally
-            {
-                KillQuietly(grandchild);
-            }
-        }
+        public Task Windows_KillAsync_EndsTheChildAndItsGrandchild() =>
+            CheckWindowsGrandchildAsync(entireProcessTree: true);
 
         /// <summary>Control: without the tree only the child is killed, and the same grandchild survives.</summary>
         [TestMethod]
-        public async Task Windows_KillAsyncWithoutTree_LeavesTheGrandchild()
-        {
-            RequireWindows();
-
-            using var terminal = await SpawnWindowsGrandchildParentAsync();
-            int grandchild = await ReadGrandchildPidAsync(terminal);
-
-            try
-            {
-                await terminal.KillAsync(entireProcessTree: false);
-
-                terminal.WaitForExit(TestTimeoutMs).Should().BeTrue("Kill ends the child");
-
-                // Checked before Dispose, which closes the job (KILL_ON_JOB_CLOSE) and would end it anyway.
-                IsAlive(grandchild).Should().BeTrue(
-                    "entireProcessTree: false kills the child alone, so the grandchild (pid {0}) should survive", grandchild);
-            }
-            finally
-            {
-                KillQuietly(grandchild);
-            }
-        }
+        public Task Windows_KillAsyncWithoutTree_LeavesTheGrandchild() =>
+            CheckWindowsGrandchildAsync(entireProcessTree: false);
 
         /// <summary>macOS Kill still escalates to SIGKILL for a child that ignores SIGHUP, now from a timer.</summary>
         [TestMethod]
@@ -610,48 +572,64 @@ namespace Porta.Pty.Tests
             }
         }
 
-        /// <summary>A PowerShell pty child that starts a long-running PowerShell grandchild and prints its pid.</summary>
-        private static async Task<IPtyConnection> SpawnWindowsGrandchildParentAsync()
+        private static async Task CheckWindowsGrandchildAsync(bool entireProcessTree)
         {
-            const string Script =
-                "$p = Start-Process -FilePath powershell.exe "
-                + "-ArgumentList '-NoProfile','-Command','while ($true) { Start-Sleep -Seconds 1 }' "
-                + "-NoNewWindow -PassThru; "
-                + "Write-Output ('GRANDCHILD=' + $p.Id); "
-                + "Wait-Process -Id $p.Id";
+            RequireWindows();
 
-            var options = ShellOptions(string.Empty);
-            options.App = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            options.CommandLine = new[]
-            {
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                Convert.ToBase64String(Encoding.Unicode.GetBytes(Script)),
-            };
-
-            using var cts = new CancellationTokenSource(TestTimeoutMs);
-            return await PtyProvider.SpawnAsync(options, cts.Token);
-        }
-
-        private static void KillQuietly(int pid)
-        {
-            if (!IsWindows)
-            {
-                kill(pid, SIGKILL);
-                return;
-            }
-
+            IPtyConnection? terminal = null;
             try
             {
-                using var process = Process.GetProcessById(pid);
-                process.Kill();
+                string name = $"porta-pty-{Guid.NewGuid():N}";
+                using var pipe = new NamedPipeServerStream(name, PipeDirection.Out, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+                // The outer cmd waits for the inner cmd in the same job. Each /s /c strips one
+                // pair of quotes, so only the inner cmd opens the pipe and blocks reading it.
+                var options = ShellOptions(string.Empty);
+                const int released = 42;
+                string read = $@"set /p wait=<\\.\pipe\{name} && exit {released}";
+                options.CommandLine = new[] { "/d", "/s", "/c", $"\"\"{options.App}\" /d /e:on /s /c \"{read}\"\"" };
+                using var cts = new CancellationTokenSource(TestTimeoutMs);
+                terminal = await PtyProvider.SpawnAsync(options, cts.Token);
+                await pipe.WaitForConnectionAsync(cts.Token);
+                if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out int pid))
+                {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+                }
+
+                pid.Should().NotBe(terminal.Pid, "the grandchild must open the pipe itself");
+                using var grandchild = Process.GetProcessById(pid);
+                _ = grandchild.SafeHandle; // Keep the same process handle across the kill and exit checks.
+                grandchild.HasExited.Should().BeFalse();
+                terminal.HasExited.Should().BeFalse();
+
+                await terminal.KillAsync(entireProcessTree);
+                terminal.WaitForExit(TestTimeoutMs).Should().BeTrue("KillAsync ends the child");
+                if (entireProcessTree)
+                {
+                    grandchild.WaitForExit(TestTimeoutMs).Should().BeTrue("terminating the job ends the grandchild");
+                }
+                else
+                {
+                    grandchild.HasExited.Should().BeFalse("killing only the child leaves the grandchild running");
+
+                    // Prove it can still read after its parent has gone, before closing the job.
+                    using var release = new CancellationTokenSource(TestTimeoutMs);
+                    await pipe.WriteAsync("done\r\n"u8.ToArray(), release.Token);
+                    grandchild.WaitForExit(TestTimeoutMs).Should().BeTrue("the input releases the grandchild");
+                    grandchild.ExitCode.Should().Be(released, "the grandchild completed its redirected read");
+                }
             }
-            catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            finally
             {
-                // Already gone.
+                // Closing the pipe releases the reader first. Closing the job ends any survivors,
+                // including on a timeout before we know the grandchild's PID.
+                terminal?.Dispose();
             }
         }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
 
         private static void RequireInheritedVariable()
         {

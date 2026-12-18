@@ -95,6 +95,11 @@ namespace Porta.Pty
                 throw new ArgumentNullException(nameof(options.Environment));
             }
 
+            if (options.BeforeLinuxExecAsync != null && !OperatingSystem.IsLinux())
+            {
+                throw new PlatformNotSupportedException($"{nameof(PtyOptions.BeforeLinuxExecAsync)} requires Linux.");
+            }
+
             if (options.InheritEnvironment)
             {
                 IDictionary<string, string> environment = MergeEnvironment(PlatformServices.PtyEnvironment, null);

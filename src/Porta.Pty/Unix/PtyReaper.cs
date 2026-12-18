@@ -103,6 +103,36 @@ namespace Porta.Pty.Unix
         /// <summary>Gets how many sweeps have completed, so a test can wait for later ones rather than for time.</summary>
         internal int Sweeps => Volatile.Read(ref this.sweeps);
 
+        // Tests can fail just this registration without exhausting the test process's fds.
+        internal Func<int, int, int> WatchGatedChild { get; set; } = pty_exit_watch;
+
+        // Never collect during setup. The spawn owns the PID until the final nonblocking
+        // permission write succeeds. Neither the queue drain nor a sweep can see an
+        // uncommitted entry. On rollback, the queue still drains the pidfd at child exit.
+        internal void RegisterGated(int pid, ReapAttempt attempt, Action<int> onExited, Action commit)
+        {
+            lock (this.gate)
+            {
+                var entry = new Entry(attempt, onExited);
+                this.children[pid] = entry;
+                try
+                {
+                    if (this.WatchGatedChild(this.queue, pid) != 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Could not watch gated pty child {pid} for exit (errno {Marshal.GetLastPInvokeError()}).");
+                    }
+
+                    commit();
+                }
+                catch
+                {
+                    this.RemoveIfCurrent(pid, entry);
+                    throw;
+                }
+            }
+        }
+
         /// <summary>
         /// Whether this kernel can report child exits.
         /// </summary>
@@ -114,9 +144,10 @@ namespace Porta.Pty.Unix
         /// </summary>
         internal void Register(int pid, ReapAttempt attempt, Action<int> onExited)
         {
+            var entry = new Entry(attempt, onExited);
             lock (this.gate)
             {
-                this.children[pid] = new Entry(attempt, onExited);
+                this.children[pid] = entry;
             }
 
             if (pty_exit_watch(this.queue, pid) == 0)
@@ -136,10 +167,7 @@ namespace Porta.Pty.Unix
                 return;
             }
 
-            lock (this.gate)
-            {
-                this.children.Remove(pid);
-            }
+            this.RemoveIfCurrent(pid, entry);
 
             // Still running and still unwatchable, so nothing will ever reap it. There is no
             // polling fallback to fall back TO any more, and pretending otherwise would hand back
@@ -152,19 +180,16 @@ namespace Porta.Pty.Unix
                 $"Could not watch pty child {pid} for exit (errno {watchError}).");
         }
 
-        /// <summary>
-        /// Stops watching a pid.
-        /// </summary>
-        /// <remarks>
-        /// Deliberately NOT called from PtyConnection.Dispose. A disposed connection has signalled
-        /// its child but not collected it, and dropping the watch there left a zombie for the life
-        /// of the host process. Kept for a caller that genuinely knows a pid is already reaped.
-        /// </remarks>
-        internal void Unregister(int pid)
+        // waitpid can free the PID before its collector gets back here. A replacement
+        // registration belongs to a different child, even when the dictionary key matches.
+        private void RemoveIfCurrent(int pid, Entry entry)
         {
             lock (this.gate)
             {
-                this.children.Remove(pid);
+                if (this.children.TryGetValue(pid, out var current) && ReferenceEquals(current, entry))
+                {
+                    this.children.Remove(pid);
+                }
             }
         }
 
@@ -359,10 +384,7 @@ namespace Porta.Pty.Unix
                 return ReapOutcome.Unwatchable;
             }
 
-            lock (this.gate)
-            {
-                this.children.Remove(pid);
-            }
+            this.RemoveIfCurrent(pid, entry);
 
             if (result < 0)
             {

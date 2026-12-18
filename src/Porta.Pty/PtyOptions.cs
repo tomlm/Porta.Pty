@@ -5,6 +5,8 @@ namespace Porta.Pty
 {
     using System;
     using System.Collections.Generic;
+    using System.Threading;
+    using System.Threading.Tasks;
 
     /// <summary>
     /// Options for spawning a new pty process.
@@ -64,6 +66,33 @@ namespace Porta.Pty
         /// variable to the empty string. When true, as before, an empty value removes the variable.
         /// </remarks>
         public bool InheritEnvironment { get; set; } = true;
+
+        /// <summary>
+        /// Gets or sets an optional Linux-only callback run in the parent with the child PID and
+        /// spawn cancellation token before the child may execute the requested program.
+        /// </summary>
+        /// <remarks>
+        /// Supply a single delegate. Compose multiple operations inside it and await them all.
+        /// After success, cancellation and the permission write are serialized. If cancellation
+        /// wins, or the callback throws, the spawn aborts. Once permission wins, cancellation
+        /// has no effect. After the callback, the native child must report readiness within
+        /// three seconds. Watcher setup completes before the final permission byte. A successful
+        /// spawn does not guarantee exec success.
+        /// The callback must honor cancellation, use a finite deadline and finish all work
+        /// involving the PID before returning. The library waits for it to settle even on
+        /// cancellation so the PID cannot be reused meanwhile.
+        /// Leave collection of this child to Porta.Pty. The host must not enable automatic child
+        /// reaping or collect this PID independently. Do not wait for the program in the callback.
+        /// Keep standard descriptors 0 through 2 open and stable during spawn. The gated child
+        /// needs close_range or a readable /proc/self/fd to verify descriptor cleanup. Other
+        /// forks must leave inherited gate sockets alone. The protocol does not authenticate peers.
+        /// A separate child PID namespace requires pidfd_open on the parent. Do not suspend the
+        /// child. While waiting, it uses a temporary SIGCONT on spawning-thread exit to check
+        /// parent liveness. A child stopped before it arms that wakeup or frozen externally
+        /// cannot check for parent loss until allowed to run again.
+        /// Setting this on another platform or with an older Linux shim fails the spawn.
+        /// </remarks>
+        public Func<int, CancellationToken, Task>? BeforeLinuxExecAsync { get; set; }
 
         /// <summary>
         /// Gets or sets a value indicating whether reads and writes should complete without holding
