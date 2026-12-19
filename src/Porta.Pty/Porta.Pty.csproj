@@ -42,7 +42,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.Console.ConPTY" Version="1.24.260710001" GeneratePathProperty="true" />
-    <PackageReference Include="Patina.NET" Version="4.0.0-rc002" PrivateAssets="all" />
+    <PackageReference Include="Patina.NET" Version="4.0.0" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
