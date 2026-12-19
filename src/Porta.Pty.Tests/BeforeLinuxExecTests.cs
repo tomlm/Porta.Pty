@@ -115,6 +115,7 @@ namespace Porta.Pty.Tests
             };
 
             using var cts = new CancellationTokenSource(TimeoutMs);
+            CancellationToken expectedToken = cts.Token;
             int calls = 0;
             int child = 0;
             if (gated)
@@ -123,7 +124,7 @@ namespace Porta.Pty.Tests
                 {
                     calls++;
                     child = pid;
-                    token.Should().Be(cts.Token);
+                    token.Should().Be(expectedToken);
                     await WaitForGateAsync(pid, token);
                     File.Exists(this.Marker).Should().BeFalse();
                 };
