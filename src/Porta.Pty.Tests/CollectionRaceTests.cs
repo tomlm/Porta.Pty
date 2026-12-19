@@ -202,9 +202,9 @@ namespace Porta.Pty.Tests
             var exits = new ConcurrentQueue<int>();
             probe.Connection.ProcessExited += (_, e) => exits.Enqueue(e.ExitCode);
             var signallers = new ConcurrentQueue<Thread>();
-            probe.Waits.AfterCollect = () =>
+            probe.Waits.AfterCollect = signal =>
             {
-                var signaller = new Thread(() => probe.Signal(0));
+                var signaller = new Thread(() => signal(0));
                 signaller.Start();
                 signaller.Join(200);
                 signallers.Enqueue(signaller);
@@ -512,11 +512,11 @@ namespace Porta.Pty.Tests
                 }
                 else
                 {
-                    mac.AfterSignal = signal =>
+                    mac.AfterSignal = (connection, signal) =>
                     {
                         if (signal == SIGHUP)
                         {
-                            reaped!.SetValue(mac, true);
+                            reaped!.SetValue(connection, true);
                         }
                     };
                 }
@@ -725,25 +725,28 @@ namespace Porta.Pty.Tests
         {
             private int noHangWaits;
 
-            /// <summary>Called on the collecting thread, before the library has marked the child collected.</summary>
-            public Action? AfterCollect { get; set; }
+            /// <summary>
+            /// Called on the collecting thread, before the library has marked the child collected, with the
+            /// connection's SignalChild.
+            /// </summary>
+            public Action<Func<int, bool>>? AfterCollect { get; set; }
 
             public int NoHangWaits => Volatile.Read(ref this.noHangWaits);
 
-            public int NoHang(int pid, int result, int status)
+            public int NoHang(int pid, int result, int status, Func<int, bool> signal)
             {
                 Interlocked.Increment(ref this.noHangWaits);
-                this.Waited(result == pid, status);
+                this.Waited(result == pid, status, signal);
                 return result;
             }
 
-            public bool Blocking(bool collected, int status)
+            public bool Blocking(bool collected, int status, Func<int, bool> signal)
             {
-                this.Waited(collected, status);
+                this.Waited(collected, status, signal);
                 return collected;
             }
 
-            private void Waited(bool reported, int status)
+            private void Waited(bool reported, int status, Func<int, bool> signal)
             {
                 // Low bits 0x7f are a stop or continue report, which collects nothing.
                 if (!reported || (status & 0x7f) == 0x7f || this.AfterCollect is not { } hook)
@@ -752,7 +755,7 @@ namespace Porta.Pty.Tests
                 }
 
                 var errno = Marshal.GetLastPInvokeError();
-                hook();
+                hook(signal);
                 Marshal.SetLastPInvokeError(errno);
             }
         }
@@ -832,8 +835,8 @@ namespace Porta.Pty.Tests
 
             public bool Signal(int signal) => this.SignalChild(signal);
 
-            /// <summary>Called with each signal once it is recorded, on the thread that sent it.</summary>
-            public Action<int>? AfterSignal { get; set; }
+            /// <summary>Called with this connection and each signal once it is recorded, on the thread that sent it.</summary>
+            public Action<RecordingMacConnection, int>? AfterSignal { get; set; }
 
             public WaitRecord Waits { get; } = new WaitRecord();
 
@@ -843,13 +846,13 @@ namespace Porta.Pty.Tests
             protected override int WaitPidNoHang(int pid, ref int status)
             {
                 var result = base.WaitPidNoHang(pid, ref status);
-                return this.Waits.NoHang(pid, result, status);
+                return this.Waits.NoHang(pid, result, status, this.Signal);
             }
 
             protected override bool WaitPid(int pid, ref int status)
             {
                 var collected = base.WaitPid(pid, ref status);
-                return this.Waits.Blocking(collected, status);
+                return this.Waits.Blocking(collected, status, this.Signal);
             }
 
             protected override int SendSignal(int pid, int signal)
@@ -857,7 +860,7 @@ namespace Porta.Pty.Tests
                 var result = this.forward ? base.SendSignal(pid, signal) : 0;
                 var errno = result == -1 ? Marshal.GetLastPInvokeError() : 0;
                 this.sent.Enqueue(new Sent(signal, result, errno));
-                this.AfterSignal?.Invoke(signal);
+                this.AfterSignal?.Invoke(this, signal);
                 if (result == -1)
                 {
                     Marshal.SetLastPInvokeError(errno);
@@ -886,13 +889,13 @@ namespace Porta.Pty.Tests
             protected override int WaitPidNoHang(int pid, ref int status)
             {
                 var result = base.WaitPidNoHang(pid, ref status);
-                return this.Waits.NoHang(pid, result, status);
+                return this.Waits.NoHang(pid, result, status, this.Signal);
             }
 
             protected override bool WaitPid(int pid, ref int status)
             {
                 var collected = base.WaitPid(pid, ref status);
-                return this.Waits.Blocking(collected, status);
+                return this.Waits.Blocking(collected, status, this.Signal);
             }
 
             protected override int SendSignal(int pid, int signal)

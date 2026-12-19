@@ -66,7 +66,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Windows.Console.ConPTY" Version="1.24.260710001" />
-    <PackageReference Include="Patina.NET" Version="3.0.1" />
+    <PackageReference Include="Patina.NET" Version="4.0.0-rc002" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>

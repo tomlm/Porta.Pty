@@ -835,7 +835,8 @@ namespace Porta.Pty.Tests
         /// <summary>A clock whose timers fire only when the test says so.</summary>
         private sealed class FrozenTimeProvider : TimeProvider
         {
-            private readonly List<FrozenTimer> timers = new();
+            // Each timer is owned by the caller CreateTimer returns it to; the provider keeps only its schedule.
+            private readonly List<FrozenSchedule> timers = new();
 
             public int TimersCreated
             {
@@ -852,58 +853,70 @@ namespace Porta.Pty.Tests
 
             public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
             {
-                var timer = new FrozenTimer(callback, state);
+                var schedule = new FrozenSchedule(callback, state);
                 lock (this.timers)
                 {
-                    this.timers.Add(timer);
+                    this.timers.Add(schedule);
                 }
 
-                return timer;
+                return new FrozenTimer(schedule);
             }
 
             public void FireAll()
             {
-                FrozenTimer[] all;
+                FrozenSchedule[] all;
                 lock (this.timers)
                 {
                     all = this.timers.ToArray();
                 }
 
                 this.Fired = true;
-                foreach (var timer in all)
+                foreach (var schedule in all)
                 {
-                    timer.Fire();
+                    schedule.Fire();
+                }
+            }
+        }
+
+        /// <summary>What a <see cref="FrozenTimer"/> runs, and whether its owner has disposed it.</summary>
+        private sealed class FrozenSchedule
+        {
+            private readonly TimerCallback callback;
+            private readonly object? state;
+
+            public FrozenSchedule(TimerCallback callback, object? state)
+            {
+                this.callback = callback;
+                this.state = state;
+            }
+
+            public bool Disposed { get; set; }
+
+            public void Fire()
+            {
+                if (!this.Disposed)
+                {
+                    this.callback(this.state);
                 }
             }
         }
 
         private sealed class FrozenTimer : ITimer
         {
-            private readonly TimerCallback callback;
-            private readonly object? state;
-            private bool disposed;
+            private readonly FrozenSchedule schedule;
 
-            public FrozenTimer(TimerCallback callback, object? state)
+            public FrozenTimer(FrozenSchedule schedule)
             {
-                this.callback = callback;
-                this.state = state;
+                this.schedule = schedule;
             }
 
-            public bool Change(TimeSpan dueTime, TimeSpan period) => !this.disposed;
+            public bool Change(TimeSpan dueTime, TimeSpan period) => !this.schedule.Disposed;
 
-            public void Fire()
-            {
-                if (!this.disposed)
-                {
-                    this.callback(this.state);
-                }
-            }
-
-            public void Dispose() => this.disposed = true;
+            public void Dispose() => this.schedule.Disposed = true;
 
             public ValueTask DisposeAsync()
             {
-                this.disposed = true;
+                this.schedule.Disposed = true;
                 return ValueTask.CompletedTask;
             }
         }

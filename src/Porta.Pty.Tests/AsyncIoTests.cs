@@ -104,7 +104,7 @@ namespace Porta.Pty.Tests
             using var readCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
             var buffer = new byte[4096];
 
-            Func<Task> read = async () => await terminal.ReaderStream.ReadAsync(buffer, 0, buffer.Length, readCts.Token);
+            Func<Task<int>> read = () => terminal.ReaderStream.ReadAsync(buffer, 0, buffer.Length, readCts.Token);
 
             await read.Should().ThrowAsync<OperationCanceledException>(
                 "a caller polling many idle sessions needs to be able to stop waiting on one");
@@ -287,7 +287,7 @@ namespace Porta.Pty.Tests
                 UseAsyncIo = true,
             };
 
-            IPtyConnection terminal = await PtyProvider.SpawnAsync(options, cts.Token);
+            using IPtyConnection terminal = await PtyProvider.SpawnAsync(options, cts.Token);
             int pid = terminal.Pid;
             string state = "?";
 
@@ -326,7 +326,6 @@ namespace Porta.Pty.Tests
             }
             finally
             {
-                terminal.Dispose();
                 if (ProcessState(pid).Length > 0)
                 {
                     ForceKill(pid);
@@ -392,7 +391,8 @@ namespace Porta.Pty.Tests
             await WarmUpSharedThreadsAsync();
             using var cts = new CancellationTokenSource(TestTimeoutMs);
 
-            int threadsBefore = Process.GetCurrentProcess().Threads.Count;
+            using var process = Process.GetCurrentProcess();
+            int threadsBefore = CurrentThreadCount();
 
             for (var i = 0; i < Rounds; i++)
             {
@@ -405,13 +405,13 @@ namespace Porta.Pty.Tests
             // Idle window only. Starting the clock before the churn measured the spawn work as well,
             // which on a multi-core agent can put processor time above wall time all by itself -- so
             // the bound could fail with no spin at all, and pass while hiding one.
-            TimeSpan cpuBefore = Process.GetCurrentProcess().TotalProcessorTime;
+            TimeSpan cpuBefore = process.TotalProcessorTime;
             var wall = Stopwatch.StartNew();
             await Task.Delay(2000, cts.Token);
 
             wall.Stop();
-            int threadsAfter = Process.GetCurrentProcess().Threads.Count;
-            TimeSpan cpuAfter = Process.GetCurrentProcess().TotalProcessorTime;
+            int threadsAfter = CurrentThreadCount();
+            TimeSpan cpuAfter = process.TotalProcessorTime;
 
             double cpuRatio = (cpuAfter - cpuBefore).TotalMilliseconds / wall.Elapsed.TotalMilliseconds;
             Console.WriteLine(
@@ -487,6 +487,16 @@ namespace Porta.Pty.Tests
         /// Unix creates its poller and reaper on first use; Windows initializes IOCP and process-wait
         /// infrastructure lazily. Without this the first measurement includes one-time startup cost.
         /// </remarks>
+        /// <summary>
+        /// The process's thread count now. A <see cref="Process"/> caches its thread list on first read, so a
+        /// fresh instance is taken (and released) for each count.
+        /// </summary>
+        private static int CurrentThreadCount()
+        {
+            using var process = Process.GetCurrentProcess();
+            return process.Threads.Count;
+        }
+
         private static async Task WarmUpSharedThreadsAsync()
         {
             using var cts = new CancellationTokenSource(TestTimeoutMs);
@@ -506,7 +516,7 @@ namespace Porta.Pty.Tests
                 // Settle first: the pool grows and shrinks on its own, and a measurement taken while
                 // it is still reacting to the previous phase is noise.
                 await Task.Delay(1500, cts.Token);
-                int before = Process.GetCurrentProcess().Threads.Count;
+                int before = CurrentThreadCount();
                 ThreadPool.GetAvailableThreads(out int workersBefore, out _);
 
                 for (var i = 0; i < sessions; i++)
@@ -521,7 +531,7 @@ namespace Porta.Pty.Tests
                     .ToArray();
 
                 await Task.Delay(2500, cts.Token);
-                int during = Process.GetCurrentProcess().Threads.Count;
+                int during = CurrentThreadCount();
                 ThreadPool.GetAvailableThreads(out int workersDuring, out _);
 
                 foreach (var connection in connections)

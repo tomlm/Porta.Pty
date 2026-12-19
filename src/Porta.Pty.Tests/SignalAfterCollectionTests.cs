@@ -10,6 +10,7 @@ namespace Porta.Pty.Tests
     using System.Runtime.InteropServices;
     using System.Threading;
     using System.Threading.Tasks;
+    using Patina;
 
     /// <summary>
     /// Once the child has been collected, Kill and Dispose must not signal its pid (issue #36).
@@ -236,38 +237,42 @@ namespace Porta.Pty.Tests
         /// <summary>The library's own platform connection, with the count of its platform kill step.</summary>
         private sealed class CountingConnection : IDisposable
         {
-            private readonly Func<int> kills;
-
-            private CountingConnection(Unix.PtyConnection connection, Func<int> kills)
+            private CountingConnection([Owns] Unix.PtyConnection connection)
             {
                 this.Connection = connection;
-                this.kills = kills;
             }
 
+            [Owns]
             public Unix.PtyConnection Connection { get; }
 
-            public int PlatformKills => this.kills();
+            public int PlatformKills => ((IKillCounter)this.Connection).Kills;
 
             public static CountingConnection Create(int controller, int pid, bool useAsyncIo, bool forward)
             {
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 {
                     var mac = new CountingMacConnection(controller, pid, useAsyncIo, forward);
-                    return new CountingConnection(mac, () => mac.Kills);
+                    return new CountingConnection(mac);
                 }
 
                 var linux = new CountingLinuxConnection(controller, pid, useAsyncIo, forward);
-                return new CountingConnection(linux, () => linux.Kills);
+                return new CountingConnection(linux);
             }
 
             public void Dispose() => this.Connection.Dispose();
+        }
+
+        /// <summary>The count of entries into the platform kill step, kept by each counting connection.</summary>
+        private interface IKillCounter
+        {
+            int Kills { get; }
         }
 
         /// <summary>
         /// Counts each entry into the platform kill step; when <c>forward</c> is false it sends nothing, so a
         /// call that the library should not have made cannot reach a reused pid on the developer's machine.
         /// </summary>
-        private sealed class CountingMacConnection : Mac.PtyConnection
+        private sealed class CountingMacConnection : Mac.PtyConnection, IKillCounter
         {
             private readonly bool forward;
             private int kills;
@@ -288,7 +293,7 @@ namespace Porta.Pty.Tests
         }
 
         /// <inheritdoc cref="CountingMacConnection"/>
-        private sealed class CountingLinuxConnection : Linux.PtyConnection
+        private sealed class CountingLinuxConnection : Linux.PtyConnection, IKillCounter
         {
             private readonly bool forward;
             private int kills;
