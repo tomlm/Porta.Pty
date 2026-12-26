@@ -14,7 +14,7 @@ namespace Porta.Pty
         /// Initializes a new instance of the <see cref="PtyExitedEventArgs"/> class.
         /// </summary>
         /// <param name="exitCode">Exit code of the pty process.</param>
-        internal PtyExitedEventArgs(int exitCode)
+        public PtyExitedEventArgs(int exitCode)
             : this(exitCode, exitSignal: 0)
         {
         }
@@ -24,7 +24,7 @@ namespace Porta.Pty
         /// </summary>
         /// <param name="exitCode">Exit code of the pty process; 0 when a signal ended it.</param>
         /// <param name="exitSignal">The signal that ended the pty process, or 0 when it exited.</param>
-        internal PtyExitedEventArgs(int exitCode, int exitSignal)
+        public PtyExitedEventArgs(int exitCode, int exitSignal)
         {
             this.ExitCode = exitCode;
             this.ExitSignal = exitSignal;
