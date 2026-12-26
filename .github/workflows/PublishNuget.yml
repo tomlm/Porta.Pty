@@ -145,7 +145,7 @@ jobs:
       - build-native-macos
     permissions:
       id-token: write  # trusted publishing: OIDC token exchanged for a NuGet API key
-      contents: read
+      contents: write  # the GitHub release and its tag
     steps:
       - name: Checkout 
         uses: actions/checkout@v4
@@ -296,6 +296,30 @@ jobs:
           api-key: '${{ steps.nuget-login.outputs.NUGET_API_KEY }}'
           working-directory: 'packages'
           fail-if-exists: true
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.package }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="$VERSION"  # this repo tags releases without a v (2.2.4, not v2.2.4)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          ARGS=(--target "$GITHUB_SHA" --title "$TAG" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          else
+            PREVIOUS=$(gh release list --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+            if [ -n "$PREVIOUS" ]; then
+              ARGS+=(--notes-start-tag "$PREVIOUS")
+            fi
+          fi
+          gh release create "$TAG" "${ARGS[@]}"
+          echo "Released $TAG"
 
       - name: Summary
         run: |
