@@ -109,6 +109,41 @@ namespace Porta.Pty.Windows
         }
 
         /// <summary>
+        /// Whether any process in the job object is still running.
+        /// </summary>
+        /// <param name="jobHandle">The job object handle.</param>
+        /// <returns>False if the job is empty or its handle has been closed, which ends its processes. True
+        /// if the count cannot be read, so that a caller waiting for an empty job keeps waiting.</returns>
+        public static unsafe bool HasActiveProcesses(SafeFileHandle jobHandle)
+        {
+            // Held for the call, for the same reason as in Terminate.
+            bool added = false;
+            try
+            {
+                jobHandle.DangerousAddRef(ref added);
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = default;
+                return !PInvoke.QueryInformationJobObject(
+                        (HANDLE)jobHandle.DangerousGetHandle(),
+                        JOBOBJECTINFOCLASS.JobObjectBasicAccountingInformation,
+                        &info,
+                        (uint)sizeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION),
+                        null)
+                    || info.ActiveProcesses > 0;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (added)
+                {
+                    jobHandle.DangerousRelease();
+                }
+            }
+        }
+
+        /// <summary>
         /// Terminates every process in the job object.
         /// </summary>
         /// <param name="jobHandle">The job object handle.</param>

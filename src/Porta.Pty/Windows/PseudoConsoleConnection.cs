@@ -8,6 +8,8 @@ namespace Porta.Pty.Windows
     using System.IO;
     using System.Runtime.InteropServices;
     using System.Runtime.Versioning;
+    using System.Threading;
+    using System.Threading.Tasks;
     using Microsoft.Win32.SafeHandles;
     using Patina;
 
@@ -29,6 +31,9 @@ namespace Porta.Pty.Windows
     [SupportedOSPlatform("windows10.0.17763")]
     internal sealed class PseudoConsoleConnection : IPtyConnection
     {
+        /// <summary>How often a graceful kill checks whether the job object is empty yet.</summary>
+        private static readonly TimeSpan JobRecheckInterval = TimeSpan.FromMilliseconds(20);
+
         private readonly Process process;
         private readonly object disposeLock = new object();
         private PseudoConsoleConnectionHandles? handles;
@@ -177,23 +182,93 @@ namespace Porta.Pty.Windows
         }
 
         /// <inheritdoc/>
-        public System.Threading.Tasks.Task KillAsync(bool entireProcessTree = true, TimeSpan? grace = null)
+        public Task KillAsync(bool entireProcessTree = true, TimeSpan? grace = null)
         {
             if (grace < TimeSpan.Zero)
             {
                 throw new ArgumentOutOfRangeException(nameof(grace), grace, "The grace period cannot be negative.");
             }
 
-            // No SIGHUP to wait out, so grace has nothing to do here. The job object holds the process and
-            // everything it starts (nothing breaks away), so terminating it is the whole tree, the
-            // descendants of a descendant that has already exited included.
+            // The job object holds the process and everything it starts (nothing breaks away), so
+            // terminating it is the whole tree, the descendants of a descendant that has already exited
+            // included.
             SafeFileHandle? job = this.handles?.JobObjectHandle;
+
+            // Only for the tree: closing the pseudoconsole reaches every process attached to it, so it
+            // cannot be used to ask the child alone.
+            if (entireProcessTree && job != null && grace > TimeSpan.Zero)
+            {
+                return this.CloseThenTerminateAsync(job, grace.Value);
+            }
+
             if (!entireProcessTree || job == null || !JobObject.Terminate(job))
             {
                 this.process.Kill(entireProcessTree);
             }
 
-            return System.Threading.Tasks.Task.CompletedTask;
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Closes the pseudoconsole, which sends CTRL_CLOSE_EVENT to everything attached to it, as closing a
+        /// console window does; then terminates the job once it is empty or the grace period is over.
+        /// </summary>
+        private async Task CloseThenTerminateAsync(SafeFileHandle job, TimeSpan grace)
+        {
+            PseudoConsole? toClose = null;
+            lock (this.disposeLock)
+            {
+                if (this.isDisposed)
+                {
+                    return;
+                }
+
+                if (!this.pseudoConsoleClosed)
+                {
+                    // Set before closing, so that a Resize from here on is a no-op.
+                    this.pseudoConsoleClosed = true;
+                    toClose = this.handles?.PseudoConsoleHandle;
+                }
+            }
+
+            if (toClose != null)
+            {
+                // Before Windows 11 24H2, ClosePseudoConsole blocks until every attached process has
+                // disconnected. So: not on the caller's thread, not under the lock (Resize and Dispose
+                // take it), and not awaited, since terminating the job below is what unblocks it. LongRunning
+                // gives it a thread of its own: closing many terminals at once could otherwise fill the
+                // thread pool, and the ones left queued would spend their grace period unasked.
+                _ = Task.Factory.StartNew(
+                    toClose.Dispose, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+
+            // The job and not just the child: a shell may be gone already while something it started is
+            // still saving. Dispose closes the job, which ends the wait too.
+            var elapsed = Stopwatch.StartNew();
+            while (JobObject.HasActiveProcesses(job))
+            {
+                TimeSpan left = grace - elapsed.Elapsed;
+                if (left <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                await Task.Delay(left < JobRecheckInterval ? left : JobRecheckInterval).ConfigureAwait(false);
+            }
+
+            if (!JobObject.Terminate(job))
+            {
+                lock (this.disposeLock)
+                {
+                    // Disposed during the wait: closing the job has already ended everything in it.
+                    if (this.isDisposed)
+                    {
+                        return;
+                    }
+                }
+
+                this.process.Kill(entireProcessTree: true);
+            }
         }
 
         /// <inheritdoc/>
@@ -209,7 +284,8 @@ namespace Porta.Pty.Windows
             {
                 if (this.pseudoConsoleClosed)
                 {
-                    // The child has exited and the pseudoconsole went with it, but this CONNECTION
+                    // The child has exited and the pseudoconsole went with it, or a graceful kill has
+                    // closed it, but this CONNECTION
                     // is still alive and undisposed -- so throwing ObjectDisposedException here
                     // would fault a caller who has disposed nothing. A terminal that resizes on
                     // every window change hits this the moment a shell exits, before the pane is
@@ -248,9 +324,8 @@ namespace Porta.Pty.Windows
                     // requires. Closed BEFORE raising the event so a handler can drain through EOF.
                     //
                     // Async path only. The blocking path has always behaved this way and stays
-                    // untouched. Under the same lock Dispose uses for its flag, so the two callers
-                    // of PseudoConsole.Dispose cannot interleave: its idempotence guard is a plain
-                    // bool, safe only when calls are serialized.
+                    // untouched. A no-op if a graceful kill got to the pseudoconsole first; that close may
+                    // still be running when the event is raised, and a drain then reaches EOF once it ends.
                     this.handles.PseudoConsoleHandle.Dispose();
                     this.pseudoConsoleClosed = true;
                 }

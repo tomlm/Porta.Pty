@@ -537,6 +537,94 @@ namespace Porta.Pty.Tests
         public Task Windows_KillAsyncWithoutTree_LeavesTheGrandchild() =>
             CheckWindowsGrandchildAsync(entireProcessTree: false);
 
+        /// <summary>
+        /// With a grace period the child gets CTRL_CLOSE_EVENT and time to act on it. The hour shows that
+        /// the kill ends with the last process and not with the grace period.
+        /// </summary>
+        [TestMethod]
+        [DataRow(false, DisplayName = "blocking")]
+        [DataRow(true, DisplayName = "async")]
+        public async Task Windows_KillAsync_WithGrace_LetsTheChildFinish(bool useAsyncIo)
+        {
+            RequireWindows();
+            using var log = new CloseLog();
+            using var terminal = await SpawnCloseHandlerAsync(log, saveMs: 500, useAsyncIo);
+
+            await CompletesAsync(terminal.KillAsync(grace: TimeSpan.FromHours(1)));
+
+            terminal.WaitForExit(TestTimeoutMs).Should().BeTrue();
+            log.Read().Should().Be("closing saved ", "the child should finish its close handler");
+            terminal.ExitCode.Should().Be(CloseHandlerExitCode, "the child should end itself, not be terminated");
+        }
+
+        /// <summary>The shell has already exited, but a program it left behind must still get its time.</summary>
+        [TestMethod]
+        public async Task Windows_KillAsync_WithGrace_WaitsForAGrandchildThatOutlivesTheShell()
+        {
+            RequireWindows();
+            using var log = new CloseLog();
+            using var terminal = await SpawnCloseHandlerAsync(log, saveMs: 500, useAsyncIo: false, throughShell: true);
+            terminal.WaitForExit(TestTimeoutMs).Should().BeTrue("precondition: the shell does not wait for what it started");
+            log.Read().Should().BeEmpty("precondition: the grandchild has not been asked to close yet");
+
+            await CompletesAsync(terminal.KillAsync(grace: TimeSpan.FromHours(1)));
+
+            log.Read().Should().Be("closing saved ");
+        }
+
+        [TestMethod]
+        public async Task Windows_KillAsync_GraceOver_TerminatesTheChild()
+        {
+            RequireWindows();
+            using var log = new CloseLog();
+            using var terminal = await SpawnCloseHandlerAsync(log, saveMs: 60_000, useAsyncIo: false);
+
+            await CompletesAsync(terminal.KillAsync(grace: TimeSpan.FromSeconds(1)));
+
+            terminal.WaitForExit(TestTimeoutMs).Should().BeTrue();
+            log.Read().Should().Be("closing ");
+            terminal.ExitCode.Should().Be(1, "the job should be terminated before Windows gives up on the handler itself");
+        }
+
+        /// <summary>Control: the default stays an immediate kill on Windows, with no close event.</summary>
+        [TestMethod]
+        public async Task Windows_KillAsync_WithoutGrace_SendsNoCloseEvent()
+        {
+            RequireWindows();
+            using var log = new CloseLog();
+            using var terminal = await SpawnCloseHandlerAsync(log, saveMs: 0, useAsyncIo: false);
+
+            await terminal.KillAsync();
+
+            terminal.WaitForExit(TestTimeoutMs).Should().BeTrue();
+            log.Read().Should().BeEmpty();
+            terminal.ExitCode.Should().Be(1);
+        }
+
+        /// <summary>During the grace period a resize is harmless, and Dispose ends the wait and the child.</summary>
+        [TestMethod]
+        [DataRow(false, DisplayName = "blocking")]
+        [DataRow(true, DisplayName = "async")]
+        public async Task Windows_KillAsync_ResizeAndDisposeDuringTheGrace(bool useAsyncIo)
+        {
+            RequireWindows();
+            using var log = new CloseLog();
+            using var terminal = await SpawnCloseHandlerAsync(log, saveMs: 60_000, useAsyncIo);
+            using var child = Process.GetProcessById(terminal.Pid);
+            _ = child.SafeHandle;
+
+            Task kill = terminal.KillAsync(grace: TimeSpan.FromHours(1));
+            (await WaitUntilAsync(() => log.Read().Length > 0)).Should().BeTrue("the child should get the close event");
+            kill.IsCompleted.Should().BeFalse();
+            terminal.Resize(100, 40);
+
+            terminal.Dispose();
+
+            await CompletesAsync(kill);
+            child.WaitForExit(TestTimeoutMs).Should().BeTrue("closing the job ends the child");
+            log.Read().Should().Be("closing ");
+        }
+
         /// <summary>macOS Kill still escalates to SIGKILL for a child that ignores SIGHUP, now from a timer.</summary>
         [TestMethod]
         public async Task Mac_Kill_StillEscalatesToSigKill()
@@ -568,6 +656,97 @@ namespace Porta.Pty.Tests
             if (!IsWindows)
             {
                 Assert.Inconclusive("the Windows job object; the Unix tests cover the process group");
+            }
+        }
+
+        private const int CloseHandlerExitCode = 7;
+
+        /// <summary>
+        /// Starts a program that, on CTRL_CLOSE_EVENT, logs "closing", takes <paramref name="saveMs"/>, logs
+        /// "saved" and exits with <see cref="CloseHandlerExitCode"/>. Returns once its handler is installed.
+        /// With <paramref name="throughShell"/>, a shell starts it in the background and exits.
+        /// </summary>
+        private static async Task<IPtyConnection> SpawnCloseHandlerAsync(CloseLog log, int saveMs, bool useAsyncIo, bool throughShell = false)
+        {
+            // PowerShell only as a compiler that is always there: the handler runs on a thread of its own,
+            // where a script block cannot.
+            const string source = @"
+using System; using System.IO; using System.Runtime.InteropServices; using System.Threading;
+public static class CloseHandler {
+    delegate bool Handler(int type);
+    [DllImport(""kernel32"")] static extern bool SetConsoleCtrlHandler(Handler handler, bool add);
+    [DllImport(""kernel32"")] static extern IntPtr GetCurrentProcess();
+    [DllImport(""kernel32"")] static extern bool TerminateProcess(IntPtr process, int code);
+    static Handler keep;
+    public static void Run(string log, int saveMs, int code) {
+        keep = type => {
+            if (type != 2) return false;
+            File.AppendAllText(log, ""closing "");
+            Thread.Sleep(saveMs);
+            File.AppendAllText(log, ""saved "");
+            return TerminateProcess(GetCurrentProcess(), code);
+        };
+        SetConsoleCtrlHandler(keep, true);
+        Console.WriteLine(""ARMED"");
+        Thread.Sleep(120000);
+    }
+}";
+            string script = $"Add-Type -TypeDefinition '{source}'; [CloseHandler]::Run('{log.Path.Replace("'", "''")}', {saveMs}, {CloseHandlerExitCode})";
+            string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            string[] arguments = { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) };
+
+            var options = ShellOptions($"start /b {powershell} {string.Join(' ', arguments)}");
+            options.UseAsyncIo = useAsyncIo;
+            if (!throughShell)
+            {
+                options.App = powershell;
+                options.CommandLine = arguments;
+            }
+
+            // Starting PowerShell and compiling can be slow on a busy machine; this only bounds a hang.
+            using var cts = new CancellationTokenSource(TestTimeoutMs);
+            var terminal = await PtyProvider.SpawnAsync(options, cts.Token);
+            try
+            {
+                string output = await ReadUntilAsync(terminal, "ARMED");
+                output.Should().Contain("ARMED", "the program should install its close handler");
+                return terminal;
+            }
+            catch
+            {
+                terminal.Dispose();
+                throw;
+            }
+        }
+
+        private static async Task CompletesAsync(Task task)
+        {
+            (await Task.WhenAny(task, Task.Delay(TestTimeoutMs))).Should().BeSameAs(task, "the kill should complete");
+            await task;
+        }
+
+        /// <summary>The file a close handler reports to, since its console is gone by then.</summary>
+        private sealed class CloseLog : IDisposable
+        {
+            public string Path { get; } = System.IO.Path.GetTempFileName();
+
+            public string Read()
+            {
+                using var stream = new FileStream(this.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd();
+            }
+
+            public void Dispose()
+            {
+                try
+                {
+                    File.Delete(this.Path);
+                }
+                catch (IOException)
+                {
+                    // A child still ending can hold it for a moment; it is a temporary file.
+                }
             }
         }
 
