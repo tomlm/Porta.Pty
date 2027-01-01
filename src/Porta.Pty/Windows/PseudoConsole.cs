@@ -397,7 +397,7 @@ namespace Porta.Pty.Windows
         /// <inheritdoc/>
         public void Dispose()
         {
-            // Interlocked because a graceful kill closes on a thread-pool thread, outside the connection's
+            // Interlocked because a graceful kill closes on a thread of its own, outside the connection's
             // lock, and can meet Dispose or the exit callback here. Exactly one of them may close the handle.
             if (Interlocked.Exchange(ref this.disposed, 1) != 0)
             {

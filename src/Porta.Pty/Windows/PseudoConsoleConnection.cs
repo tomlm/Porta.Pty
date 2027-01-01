@@ -8,6 +8,7 @@ namespace Porta.Pty.Windows
     using System.IO;
     using System.Runtime.InteropServices;
     using System.Runtime.Versioning;
+    using System.Threading;
     using System.Threading.Tasks;
     using Microsoft.Win32.SafeHandles;
     using Patina;
@@ -234,8 +235,11 @@ namespace Porta.Pty.Windows
             {
                 // Before Windows 11 24H2, ClosePseudoConsole blocks until every attached process has
                 // disconnected. So: not on the caller's thread, not under the lock (Resize and Dispose
-                // take it), and not awaited, since terminating the job below is what unblocks it.
-                _ = Task.Run(toClose.Dispose);
+                // take it), and not awaited, since terminating the job below is what unblocks it. LongRunning
+                // gives it a thread of its own: closing many terminals at once could otherwise fill the
+                // thread pool, and the ones left queued would spend their grace period unasked.
+                _ = Task.Factory.StartNew(
+                    toClose.Dispose, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             }
 
             // The job and not just the child: a shell may be gone already while something it started is
@@ -320,7 +324,8 @@ namespace Porta.Pty.Windows
                     // requires. Closed BEFORE raising the event so a handler can drain through EOF.
                     //
                     // Async path only. The blocking path has always behaved this way and stays
-                    // untouched. A no-op if a graceful kill or Dispose got to the pseudoconsole first.
+                    // untouched. A no-op if a graceful kill got to the pseudoconsole first; that close may
+                    // still be running when the event is raised, and a drain then reaches EOF once it ends.
                     this.handles.PseudoConsoleHandle.Dispose();
                     this.pseudoConsoleClosed = true;
                 }
