@@ -2,6 +2,7 @@ CreateJobObject
 SetInformationJobObject
 AssignProcessToJobObject
 TerminateJobObject
+QueryInformationJobObject
 InitializeProcThreadAttributeList
 UpdateProcThreadAttribute
 DeleteProcThreadAttributeList
@@ -25,5 +26,6 @@ PROCESS_INFORMATION
 PROCESS_CREATION_FLAGS
 STARTUPINFOW_FLAGS
 JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
 JOB_OBJECT_LIMIT
 JOBOBJECTINFOCLASS

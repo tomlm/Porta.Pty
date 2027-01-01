@@ -11,6 +11,7 @@ namespace Porta.Pty.Windows
     using System.Diagnostics.CodeAnalysis;
     using System.Reflection;
     using System.Runtime.Versioning;
+    using System.Threading;
     // global:: is required, not stylistic. This namespace is Porta.Pty.WINDOWS, so an unqualified
     // `using Windows.Win32` binds relative to it and looks for Porta.Pty.Windows.Windows.Win32.
     // The alternative is moving the usings outside the namespace block, which is what Sylinko's fork
@@ -66,7 +67,7 @@ namespace Porta.Pty.Windows
     {
         private readonly bool outOfBand;
         private IntPtr handle;
-        private bool disposed;
+        private int disposed;
 
         private PseudoConsole(IntPtr handle, bool outOfBand)
         {
@@ -379,7 +380,7 @@ namespace Porta.Pty.Windows
         /// <inheritdoc/>
         public void Resize(int cols, int rows)
         {
-            ObjectDisposedException.ThrowIf(this.disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposed) != 0, this);
 
             var size = new COORD { X = (short)cols, Y = (short)rows };
             int hr = this.outOfBand
@@ -396,12 +397,12 @@ namespace Porta.Pty.Windows
         /// <inheritdoc/>
         public void Dispose()
         {
-            if (this.disposed)
+            // Interlocked because a graceful kill closes on a thread of its own, outside the connection's
+            // lock, and can meet Dispose or the exit callback here. Exactly one of them may close the handle.
+            if (Interlocked.Exchange(ref this.disposed, 1) != 0)
             {
                 return;
             }
-
-            this.disposed = true;
 
             if (this.handle == IntPtr.Zero)
             {
