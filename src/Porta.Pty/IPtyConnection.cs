@@ -103,12 +103,18 @@ namespace Porta.Pty
         /// ends early once the process has exited and nothing else in its group is alive (or is waited out
         /// where membership cannot be read), and SIGKILL then goes to the group; without it, SIGKILL is
         /// skipped if the process exits sooner. Signals are only ever sent while the process is
-        /// uncollected, so they cannot reach a process that reused its id. Ignored on Windows, which
-        /// terminates at once.
+        /// uncollected, so they cannot reach a process that reused its id.
+        /// <para>Windows: with the tree and a grace period above zero, the pseudoconsole is closed first,
+        /// which sends CTRL_CLOSE_EVENT to every process attached to it, as closing a console window does.
+        /// The job object is terminated once nothing in it is running, or when the grace period is over.
+        /// Windows itself ends a console process that has not finished handling the event after about five
+        /// seconds, so a longer grace period does not give it longer. By default, with zero, or without the
+        /// tree (the event cannot be sent to one process only), termination is immediate.</para>
         /// </param>
         /// <returns>
         /// A task that completes once SIGKILL has been sent to the group (with the tree), or once the
-        /// process has exited or SIGKILL has been sent (without it).
+        /// process has exited or SIGKILL has been sent (without it). On Windows, once termination has been
+        /// requested.
         /// </returns>
         /// <remarks>
         /// A default interface implementation calling <see cref="Kill"/>, so existing implementers keep

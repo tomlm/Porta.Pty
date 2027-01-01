@@ -120,6 +120,7 @@ terminal.Resize(80, 24);
 | `ProcessExited` | Event fired when the process exits |
 | `Resize(cols, rows)` | Resize the terminal dimensions |
 | `Kill()` | Immediately terminate the process |
+| `KillAsync(entireProcessTree, grace)` | Terminate the process and, by default, everything it started. With a `grace` period, programs are first asked to finish: SIGHUP on Unix (1 second by default), CTRL_CLOSE_EVENT on Windows (no grace by default, and Windows allows each program about 5 seconds at most) |
 | `WaitForExit(ms)` | Wait for process exit with timeout |
 
 ## Architecture
