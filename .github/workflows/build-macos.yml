@@ -46,7 +46,7 @@ jobs:
       run: dotnet restore src/Porta.Pty.sln
 
     - name: Build
-      run: dotnet build --no-restore src/Porta.Pty.sln --property WarningLevel=0
+      run: dotnet build --no-restore src/Porta.Pty.sln
 
     # The library stages its own shim into a ProjectReference consumer's output now, so there is no
     # copy step here any more. This asserts that it happened: a missing shim otherwise surfaces twenty

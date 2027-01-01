@@ -12,6 +12,7 @@ namespace Porta.Pty.Tests
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
+    using Patina;
 
     /// <summary>
     /// Covers <see cref="PtyOptions.UseAsyncIo"/>.
@@ -509,7 +510,7 @@ namespace Porta.Pty.Tests
         private static async Task<IdleCost> MeasureIdleCostAsync(int sessions, bool useAsyncIo)
         {
             using var cts = new CancellationTokenSource(TestTimeoutMs);
-            var connections = new List<IPtyConnection>();
+            var connections = new ConnectionSet();
 
             try
             {
@@ -570,14 +571,32 @@ namespace Porta.Pty.Tests
             }
             finally
             {
-                foreach (var connection in connections)
+                connections.Dispose();
+            }
+        }
+
+        private readonly record struct IdleCost(int Threads, int Workers);
+
+        /// <summary>Connections disposed together. A type, because a local list cannot be marked [Owns].</summary>
+        private sealed class ConnectionSet : IEnumerable<IPtyConnection>, IDisposable
+        {
+            [Owns]
+            private readonly List<IPtyConnection> connections = new();
+
+            public void Add([Owns] IPtyConnection connection) => this.connections.Add(connection);
+
+            public IEnumerator<IPtyConnection> GetEnumerator() => this.connections.GetEnumerator();
+
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => this.GetEnumerator();
+
+            public void Dispose()
+            {
+                foreach (var connection in this.connections)
                 {
                     connection.Dispose();
                 }
             }
         }
-
-        private readonly record struct IdleCost(int Threads, int Workers);
 
         private static async Task<string> ReadUntilAsync(IPtyConnection terminal, string needle, TimeSpan timeout)
         {
