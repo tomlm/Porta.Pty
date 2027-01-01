@@ -342,8 +342,7 @@ namespace Porta.Pty.Tests
         {
             RequireUnix();
 
-            using var terminal = await SpawnShellAsync("exec sleep 600");
-            var connection = (Unix.PtyConnection)terminal;
+            using var connection = (Unix.PtyConnection)await SpawnShellAsync("exec sleep 600");
             var clock = new FrozenTimeProvider();
             int probes = 0;
             connection.KillTimeProvider = clock;
@@ -353,7 +352,7 @@ namespace Porta.Pty.Tests
                 return -1;
             };
 
-            Task kill = terminal.KillAsync(grace: TimeSpan.FromHours(1));
+            Task kill = connection.KillAsync(grace: TimeSpan.FromHours(1));
 
             (await WaitUntilAsync(() => Volatile.Read(ref probes) > 0)).Should().BeTrue("the child dies of SIGHUP, after which the kill asks about its group");
             (await Task.WhenAny(kill, Task.Delay(500))).Should().NotBeSameAs(kill, "an unreadable group must not count as empty");
@@ -361,8 +360,8 @@ namespace Porta.Pty.Tests
             clock.FireAll();
             await kill.WaitAsync(TimeSpan.FromMilliseconds(TestTimeoutMs));
 
-            terminal.WaitForExit(TestTimeoutMs).Should().BeTrue();
-            terminal.ExitSignal.Should().Be(SIGHUP);
+            connection.WaitForExit(TestTimeoutMs).Should().BeTrue();
+            connection.ExitSignal.Should().Be(SIGHUP);
         }
 
         /// <summary>

@@ -338,7 +338,6 @@ namespace Porta.Pty.Tests
                 .GetAwaiter().GetResult();
 
             var chunks = new List<string>();
-            var done = new ManualResetEventSlim(false);
             var thread = new Thread(() =>
             {
                 var bytes = new byte[4096];
@@ -362,10 +361,6 @@ namespace Porta.Pty.Tests
                 catch
                 {
                     // Torn down; the dump below reports whatever arrived.
-                }
-                finally
-                {
-                    done.Set();
                 }
             })
             {

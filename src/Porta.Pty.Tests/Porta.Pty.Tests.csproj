@@ -10,6 +10,8 @@
     <RollForward>Major</RollForward>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
+    <!-- Ownership problems Patina finds (leaks, use after dispose) fail the build. -->
+    <PatinaStrict>true</PatinaStrict>
     <IsPackable>false</IsPackable>
 
     <!-- Microsoft Testing Platform.

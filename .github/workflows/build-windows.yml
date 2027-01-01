@@ -31,7 +31,7 @@ jobs:
       run: dotnet restore src/Porta.Pty.sln
 
     - name: Build
-      run: dotnet build --no-restore src/Porta.Pty.sln --property WarningLevel=0
+      run: dotnet build --no-restore src/Porta.Pty.sln
       
     - name: Test
       run: dotnet test --no-build --verbosity normal src/Porta.Pty.sln
